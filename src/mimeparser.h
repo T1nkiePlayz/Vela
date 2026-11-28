@@ -11,6 +11,11 @@ namespace MimeParser {
 // are skipped. Returns an empty string when no text part exists.
 QString plainTextBody(const QByteArray &rawMessage);
 
+// Security/provenance analysis of a raw message, as compact JSON:
+// {auth:{spf,dkim,dmarc}, replyToMismatch, unsubscribe, attachments:[{name,type,size}],
+//  links:[{host,url,deceptive}], trackers, warnings:[...]}. Nothing is fetched or rendered.
+QString inspectJson(const QByteArray &rawMessage);
+
 QString htmlToText(const QString &html);
 QByteArray decodeQuotedPrintable(const QByteArray &input);
 

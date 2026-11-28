@@ -25,6 +25,7 @@ struct MailSyncBatch {
 
 struct MailFullBodyResult {
     QString plainText;
+    QString insights; // JSON from MimeParser::inspectJson (PurelyMail only for now)
     QString error;
     QString accessToken;
     QDateTime accessTokenExpiresAt;

@@ -35,7 +35,8 @@ signals:
     void statusChanged();
     void messagesUpdated();
     void mailSendStateChanged(const QString &id, const QString &state, const QString &error);
-    void fullBodyFetched(const QString &messageId, const QString &plainText, const QString &error);
+    void fullBodyFetched(const QString &messageId, const QString &plainText, const QString &error,
+                         const QString &insights = {});
 
 private:
     void connectToDaemon();

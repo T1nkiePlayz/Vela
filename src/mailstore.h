@@ -31,6 +31,8 @@ public:
                       const QString &remoteId,
                       const QString &fullBody,
                       QString *error = nullptr);
+    bool saveInsights(const QString &messageId, const QString &json);
+    QString loadInsights(const QString &messageId) const;
     bool loadAccounts(QList<MailAccount> *accounts, QString *error = nullptr) const;
     bool saveAccount(const MailAccount &account, QString *error = nullptr);
     bool removeAccount(const QString &accountId, QString *error = nullptr);

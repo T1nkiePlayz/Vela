@@ -138,7 +138,8 @@ void DaemonLink::onReadyRead()
         } else if (ev == QLatin1String("body")) {
             emit fullBodyFetched(msg.value(QStringLiteral("messageId")).toString(),
                                  msg.value(QStringLiteral("text")).toString(),
-                                 msg.value(QStringLiteral("error")).toString());
+                                 msg.value(QStringLiteral("error")).toString(),
+                                 msg.value(QStringLiteral("insights")).toString());
         }
     }
 }

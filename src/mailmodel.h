@@ -53,7 +53,8 @@ public:
     Q_INVOKABLE void retryFullBody(const QString &id);
     void completeFullBodyFetch(const QString &messageId,
                                const QString &plainText,
-                               const QString &error);
+                               const QString &error,
+                               const QString &insights = {});
     Q_INVOKABLE void toggleStar(const QString &id);
     Q_INVOKABLE void sendMessage(const QString &to, const QString &subject, const QString &body);
     Q_INVOKABLE void reload();

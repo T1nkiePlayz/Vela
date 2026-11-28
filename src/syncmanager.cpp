@@ -394,7 +394,7 @@ void SyncManager::completeBodyFetch(const QString &messageId,
                                    CachedAccessToken{clientId, result.accessToken,
                                                      result.accessTokenExpiresAt});
     }
-    emit fullBodyFetched(messageId, result.plainText, result.error);
+    emit fullBodyFetched(messageId, result.plainText, result.error, result.insights);
 }
 
 void SyncManager::pruneAccountTokens()

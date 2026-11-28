@@ -34,10 +34,11 @@ DaemonServer::DaemonServer(SyncManager *sync, QObject *parent)
         broadcast(encode({{QStringLiteral("ev"), QStringLiteral("messagesUpdated")}}));
     });
     connect(m_sync, &SyncManager::fullBodyFetched, this,
-            [this](const QString &id, const QString &text, const QString &error) {
+            [this](const QString &id, const QString &text, const QString &error, const QString &insights) {
         broadcast(encode({{QStringLiteral("ev"), QStringLiteral("body")},
                           {QStringLiteral("messageId"), id},
                           {QStringLiteral("text"), text},
+                          {QStringLiteral("insights"), insights},
                           {QStringLiteral("error"), error}}));
     });
 }

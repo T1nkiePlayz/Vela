@@ -259,6 +259,8 @@ QVariantMap MailModel::selectedMessage() const
     QVariantMap selected = toVariantMap(message);
     selected.insert(QStringLiteral("bodyLoading"), message.bodyLoading);
     selected.insert(QStringLiteral("bodyError"), message.bodyError);
+    selected.insert(QStringLiteral("insights"),
+                    m_store && message.fullBodyLoaded ? m_store->loadInsights(message.id) : QString{});
     selected.insert(QStringLiteral("fullBodySupported"),
                     m_fullBodySupportedAccounts.contains(message.accountId));
     return selected;
@@ -352,7 +354,8 @@ void MailModel::selectMessage(const QString &id)
 
 void MailModel::completeFullBodyFetch(const QString &messageId,
                                       const QString &plainText,
-                                      const QString &error)
+                                      const QString &error,
+                                      const QString &insights)
 {
     const int index = indexForId(messageId);
     if (index < 0) {
@@ -370,6 +373,9 @@ void MailModel::completeFullBodyFetch(const QString &messageId,
                                          plainText, &message.bodyError)) {
             message.fullBody = plainText;
             message.fullBodyLoaded = true;
+            if (!insights.isEmpty()) {
+                m_store->saveInsights(message.id, insights);
+            }
         }
     }
     if (m_selectedId == messageId) {

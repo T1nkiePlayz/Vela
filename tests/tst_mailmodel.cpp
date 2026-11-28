@@ -1234,6 +1234,31 @@ private slots:
         QCOMPARE(result.plainText, QStringLiteral("Café plain"));
     }
 
+    void inspectFlagsDeceptiveMessage()
+    {
+        const QByteArray raw =
+            "From: Bank <alerts@bank.example>\r\nReply-To: crook@evil.test\r\n"
+            "Authentication-Results: mx; spf=fail; dkim=pass; dmarc=fail\r\n"
+            "List-Unsubscribe: <mailto:u@x.test>, <https://x.test/u>\r\n"
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n"
+            "--m\r\nContent-Type: text/html\r\n\r\n"
+            "<a href=\"https://evil.test/login\">https://bank.example/login</a>"
+            "<img src=\"https://t.test/p.gif\" width=\"1\" height=\"1\">\r\n"
+            "--m\r\nContent-Type: application/octet-stream; name=\"invoice.pdf.exe\"\r\n"
+            "Content-Disposition: attachment; filename=\"invoice.pdf.exe\"\r\n"
+            "Content-Transfer-Encoding: base64\r\n\r\nAAAA\r\n--m--\r\n";
+        const QJsonObject o = QJsonDocument::fromJson(MimeParser::inspectJson(raw).toUtf8()).object();
+        QCOMPARE(o.value("auth").toObject().value("spf").toString(), QStringLiteral("fail"));
+        QVERIFY(o.value("replyToMismatch").toBool());
+        QCOMPARE(o.value("unsubscribe").toString(), QStringLiteral("https://x.test/u"));
+        QCOMPARE(o.value("trackers").toInt(), 1);
+        QCOMPARE(o.value("attachments").toArray().size(), 1);
+        QVERIFY(o.value("links").toArray().at(0).toObject().value("deceptive").toBool());
+        QVERIFY(o.value("warnings").toArray().size() >= 5);
+        QVERIFY(QJsonDocument::fromJson(MimeParser::inspectJson("Subject: x\r\n\r\nhi").toUtf8())
+                    .object().value("warnings").toArray().isEmpty());
+    }
+
     void mimeBuilderEncodesAndRejectsInjection()
     {
         OutgoingMessage m;

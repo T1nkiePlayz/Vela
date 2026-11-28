@@ -1218,6 +1218,7 @@ MailFullBodyResult PurelyMailImapClient::fetchPlainTextBody(const MailAccount &a
         result.error = QStringLiteral("The message no longer exists on the server.");
         return result;
     }
+    result.insights = MimeParser::inspectJson(raw);
     result.plainText = MimeParser::plainTextBody(raw);
     if (result.plainText.isEmpty()) {
         result.plainText = QStringLiteral("This message has no readable text content.");

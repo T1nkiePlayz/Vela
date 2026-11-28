@@ -235,6 +235,31 @@ bool MailStore::saveMessage(const QVariantMap &message, int sortOrder, QString *
     return true;
 }
 
+bool MailStore::saveInsights(const QString &messageId, const QString &json)
+{
+    if (!m_database.isOpen() || messageId.isEmpty() || json.size() > 64 * 1024) {
+        return false;
+    }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "INSERT INTO message_insights (message_id, json) VALUES (:id, :json) "
+        "ON CONFLICT(message_id) DO UPDATE SET json = excluded.json"));
+    query.bindValue(QStringLiteral(":id"), messageId);
+    query.bindValue(QStringLiteral(":json"), json);
+    return query.exec();
+}
+
+QString MailStore::loadInsights(const QString &messageId) const
+{
+    if (!m_database.isOpen()) {
+        return {};
+    }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("SELECT json FROM message_insights WHERE message_id = :id"));
+    query.bindValue(QStringLiteral(":id"), messageId);
+    return query.exec() && query.next() ? query.value(0).toString() : QString{};
+}
+
 bool MailStore::saveFullBody(const QString &messageId,
                              const QString &accountId,
                              const QString &remoteId,
@@ -728,7 +753,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 7) {
+    if (version > 8) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -956,6 +981,20 @@ bool MailStore::initializeSchema(QString *error)
             m_database.rollback();
             return false;
         }
+    }
+    if (version < 8) {
+        QSqlQuery schema(m_database);
+        if (!schema.exec(QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS message_insights ("
+                "message_id TEXT PRIMARY KEY NOT NULL, json TEXT NOT NULL)"))
+            || !schema.exec(QStringLiteral("PRAGMA user_version=8"))) {
+            assignError(error, QStringLiteral("Cannot migrate message insights"), schema.lastError());
+            return false;
+        }
+        // Best effort: keeps insights from outliving their message.
+        schema.exec(QStringLiteral(
+            "CREATE TRIGGER IF NOT EXISTS message_insights_cleanup AFTER DELETE ON messages "
+            "BEGIN DELETE FROM message_insights WHERE message_id = old.id; END"));
     }
     return true;
 }

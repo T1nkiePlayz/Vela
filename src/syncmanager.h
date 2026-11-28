@@ -47,7 +47,8 @@ signals:
     void statusChanged();
     void messagesUpdated();
     void sendStateChanged(const QString &outboxId, const QString &state, const QString &error);
-    void fullBodyFetched(const QString &messageId, const QString &plainText, const QString &error);
+    void fullBodyFetched(const QString &messageId, const QString &plainText, const QString &error,
+                         const QString &insights = {});
 
 private:
     struct CachedAccessToken {

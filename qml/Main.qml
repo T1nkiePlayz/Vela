@@ -804,6 +804,80 @@ ApplicationWindow {
                                 }
                             }
 
+                            ColumnLayout {
+                                id: insightsPanel
+                                readonly property var info: {
+                                    try { return selected.insights ? JSON.parse(selected.insights) : null }
+                                    catch (e) { return null }
+                                }
+                                visible: info !== null
+                                Layout.fillWidth: true
+                                Layout.topMargin: 14
+                                spacing: 6
+
+                                Repeater {
+                                    model: insightsPanel.info ? insightsPanel.info.warnings : []
+                                    delegate: Rectangle {
+                                        Layout.fillWidth: true
+                                        implicitHeight: warnText.implicitHeight + 14
+                                        radius: 8
+                                        color: Qt.rgba(0.91, 0.51, 0.52, 0.14)
+                                        border.width: 1
+                                        border.color: Qt.rgba(0.91, 0.51, 0.52, 0.45)
+                                        Text {
+                                            id: warnText
+                                            anchors.fill: parent
+                                            anchors.margins: 7
+                                            text: "⚠  " + modelData
+                                            color: "#e78284"
+                                            font.pixelSize: 11
+                                            wrapMode: Text.Wrap
+                                            textFormat: Text.PlainText
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    readonly property var auth: insightsPanel.info ? insightsPanel.info.auth : ({})
+                                    visible: Boolean(auth.spf || auth.dkim || auth.dmarc)
+                                    text: "Sender checks:  SPF " + (auth.spf || "–") + "  ·  DKIM "
+                                          + (auth.dkim || "–") + "  ·  DMARC " + (auth.dmarc || "–")
+                                    color: muted
+                                    font.pixelSize: 10
+                                }
+
+                                Repeater {
+                                    model: insightsPanel.info ? insightsPanel.info.attachments : []
+                                    delegate: Text {
+                                        text: "📎  " + modelData.name + "  ·  "
+                                              + Math.max(1, Math.round(modelData.size / 1024)) + " KB"
+                                        color: secondaryText
+                                        font.pixelSize: 11
+                                        elide: Text.ElideMiddle
+                                        Layout.fillWidth: true
+                                    }
+                                }
+
+                                Text {
+                                    visible: insightsPanel.info && insightsPanel.info.links.length > 0
+                                    text: insightsPanel.info
+                                          ? insightsPanel.info.links.length + " link(s) → "
+                                            + Array.from(new Set(insightsPanel.info.links.map(l => l.host))).slice(0, 4).join(", ")
+                                          : ""
+                                    color: muted
+                                    font.pixelSize: 10
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+
+                                Button {
+                                    visible: insightsPanel.info && insightsPanel.info.unsubscribe.length > 0
+                                    text: "Unsubscribe…"
+                                    flat: true
+                                    onClicked: Qt.openUrlExternally(insightsPanel.info.unsubscribe)
+                                }
+                            }
+
                             Item { Layout.fillHeight: true }
 
                             RowLayout {
