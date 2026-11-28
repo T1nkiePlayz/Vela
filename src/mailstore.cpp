@@ -219,7 +219,8 @@ bool MailStore::loadAccounts(QList<MailAccount> *accounts, QString *error) const
 
     QSqlQuery query(m_database);
     if (!query.exec(QStringLiteral(
-            "SELECT id, provider, email, display_name, oauth_client_id, enabled, created_at "
+            "SELECT id, provider, email, display_name, oauth_client_id, "
+            "oauth_credential_client_id, enabled, created_at "
             "FROM accounts ORDER BY created_at, id"))) {
         assignError(error, QStringLiteral("Cannot read mail accounts"), query.lastError());
         return false;
@@ -240,8 +241,9 @@ bool MailStore::loadAccounts(QList<MailAccount> *accounts, QString *error) const
         account.email = query.value(2).toString();
         account.displayName = query.value(3).toString();
         account.oauthClientId = query.value(4).toString();
-        account.enabled = query.value(5).toBool();
-        account.createdAt = query.value(6).toString();
+        account.oauthCredentialClientId = query.value(5).toString();
+        account.enabled = query.value(6).toBool();
+        account.createdAt = query.value(7).toString();
 
         QSqlQuery identities(m_database);
         identities.prepare(QStringLiteral(
@@ -308,11 +310,13 @@ bool MailStore::saveAccount(const MailAccount &account, QString *error)
     }
     QSqlQuery save(m_database);
     save.prepare(QStringLiteral(
-        "INSERT INTO accounts (id, provider, email, display_name, oauth_client_id, enabled, created_at) "
-        "VALUES (:id, :provider, :email, :display_name, :oauth_client_id, :enabled, :created_at) "
+        "INSERT INTO accounts (id, provider, email, display_name, oauth_client_id, "
+        "oauth_credential_client_id, enabled, created_at) "
+        "VALUES (:id, :provider, :email, :display_name, :oauth_client_id, "
+        ":oauth_credential_client_id, :enabled, :created_at) "
         "ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, email=excluded.email, "
         "display_name=excluded.display_name, oauth_client_id=excluded.oauth_client_id, "
-        "enabled=excluded.enabled"));
+        "oauth_credential_client_id=excluded.oauth_credential_client_id, enabled=excluded.enabled"));
     save.bindValue(QStringLiteral(":id"), accountId);
     save.bindValue(QStringLiteral(":provider"), provider);
     save.bindValue(QStringLiteral(":email"), email);
@@ -324,6 +328,13 @@ bool MailStore::saveAccount(const MailAccount &account, QString *error)
                                       : QStringLiteral("");
     save.bindValue(QStringLiteral(":oauth_client_id"),
                    oauthClientId.isNull() ? QStringLiteral("") : oauthClientId);
+    const QString oauthCredentialClientId = account.provider == MailProvider::Gmail
+                                                ? account.oauthCredentialClientId.trimmed()
+                                                : QStringLiteral("");
+    save.bindValue(QStringLiteral(":oauth_credential_client_id"),
+                   oauthCredentialClientId.isNull()
+                       ? QStringLiteral("")
+                       : oauthCredentialClientId);
     save.bindValue(QStringLiteral(":enabled"), account.enabled);
     save.bindValue(QStringLiteral(":created_at"),
                    account.createdAt.isEmpty()
@@ -417,7 +428,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 3) {
+    if (version > 4) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -515,6 +526,33 @@ bool MailStore::initializeSchema(QString *error)
         }
         if (!m_database.commit()) {
             assignError(error, QStringLiteral("Cannot commit Gmail client configuration migration"),
+                        m_database.lastError());
+            m_database.rollback();
+            return false;
+        }
+    }
+    if (version < 4) {
+        if (!m_database.transaction()) {
+            assignError(error, QStringLiteral("Cannot start Gmail credential pairing migration"),
+                        m_database.lastError());
+            return false;
+        }
+        QSqlQuery schema(m_database);
+        const QStringList statements{
+            QStringLiteral(
+                "ALTER TABLE accounts ADD COLUMN oauth_credential_client_id TEXT NOT NULL DEFAULT ''"),
+            QStringLiteral("PRAGMA user_version=4")
+        };
+        for (const QString &statement : statements) {
+            if (!schema.exec(statement)) {
+                assignError(error, QStringLiteral("Cannot migrate Gmail credential pairing"),
+                            schema.lastError());
+                m_database.rollback();
+                return false;
+            }
+        }
+        if (!m_database.commit()) {
+            assignError(error, QStringLiteral("Cannot commit Gmail credential pairing migration"),
                         m_database.lastError());
             m_database.rollback();
             return false;

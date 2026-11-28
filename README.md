@@ -63,8 +63,12 @@ mail, and the cache currently has no retention/purge UI or encryption.
 Account credentials are not needed to build or explore Vela. Gmail
 authorization requires a Google OAuth desktop client ID and an available
 Secret Service implementation (for example GNOME Keyring or KDE Wallet).
-Removing an account removes its local settings and Gmail refresh token, but
-never deletes server mail. There is currently no synchronized account cache;
+Refresh tokens are stored in client-specific Secret Service entries, with the
+active client/token pairing committed locally only after authorization succeeds;
+canceled attempts leave the prior pairing unchanged.
+Removing an account removes its local settings and any Vela-stored credentials
+(including a Gmail refresh token, if present), but never deletes server mail.
+There is currently no synchronized account cache;
 when that exists, account removal will preserve cached messages until the user
 separately purges them through cache management.
 

@@ -29,6 +29,13 @@ QString providerName(MailProvider provider)
     return {};
 }
 
+QString activeGmailCredentialKind(const MailAccount &account)
+{
+    return account.oauthCredentialClientId.isEmpty()
+               ? CredentialVault::legacyGmailRefreshTokenKind()
+               : CredentialVault::gmailRefreshTokenKind(account.oauthCredentialClientId);
+}
+
 } // namespace
 
 AccountManager::AccountManager(MailStore *store,
@@ -55,6 +62,7 @@ AccountManager::AccountManager(MailStore *store,
                 }
                 m_authorizationStatuses.insert(accountId, previousStatus);
                 m_pendingAuthorizationAccountId.clear();
+                m_pendingAuthorizationClientId.clear();
                 emit accountsChanged();
             }
             setError(QStringLiteral("Could not open the system browser for Gmail authorization."));
@@ -62,17 +70,100 @@ AccountManager::AccountManager(MailStore *store,
     });
     connect(m_gmailOAuth, &GmailOAuthSession::accountAuthorized,
             this, [this](const QString &accountId) {
+        const int index = indexForId(accountId);
+        const QString newClientId = m_pendingAuthorizationClientId;
+        if (accountId != m_pendingAuthorizationAccountId || index < 0 || newClientId.isEmpty()) {
+            setError(QStringLiteral("Gmail authorization completed without a matching pending account."));
+            return;
+        }
+
+        MailAccount &account = m_accounts[index];
+        const QString previousClientId = account.oauthClientId;
+        const QString previousCredentialClientId = account.oauthCredentialClientId;
+        const QString previousCredentialKind = activeGmailCredentialKind(account);
+        const QString newCredentialKind = CredentialVault::gmailRefreshTokenKind(newClientId);
+        const bool configurationChanged = account.oauthClientId != newClientId
+            || account.oauthCredentialClientId != newClientId;
+        if (configurationChanged) {
+            account.oauthClientId = newClientId;
+            account.oauthCredentialClientId = newClientId;
+            QString error;
+            if (!m_store || !m_store->saveAccount(account, &error)) {
+                account.oauthClientId = previousClientId;
+                account.oauthCredentialClientId = previousCredentialClientId;
+
+                QString cleanupError;
+                if (previousCredentialKind != newCredentialKind
+                    && (!m_credentialVault
+                        || !m_credentialVault->remove(accountId, newCredentialKind,
+                                                      &cleanupError))) {
+                    if (cleanupError.isEmpty()) {
+                        cleanupError = QStringLiteral("the staged credential could not be removed");
+                    }
+                }
+
+                QString previousStatus = m_previousAuthorizationStatuses.take(accountId);
+                if (previousStatus.isEmpty()) {
+                    previousStatus = QStringLiteral("not-authorized");
+                }
+                m_authorizationStatuses.insert(accountId, previousStatus);
+                m_pendingAuthorizationAccountId.clear();
+                m_pendingAuthorizationClientId.clear();
+                const QString saveError = error.isEmpty()
+                    ? QStringLiteral("The local account configuration could not be saved.")
+                    : error;
+                setError(cleanupError.isEmpty()
+                             ? QStringLiteral("Gmail authorization succeeded, but Vela could not save the client configuration: %1")
+                                   .arg(saveError)
+                             : QStringLiteral("Gmail authorization succeeded, but Vela could not save the client configuration (%1); %2.")
+                                   .arg(saveError, cleanupError));
+                emit accountsChanged();
+                return;
+            }
+        }
+
+        QString cleanupWarning;
+        if (previousCredentialKind != newCredentialKind && m_credentialVault
+            && !m_credentialVault->remove(accountId, previousCredentialKind, &cleanupWarning)) {
+            if (cleanupWarning.isEmpty()) {
+                cleanupWarning = QStringLiteral("an older Gmail credential could not be removed from the keyring");
+            } else {
+                cleanupWarning = QStringLiteral("an older Gmail credential could not be removed from the keyring: %1")
+                                     .arg(cleanupWarning);
+            }
+        }
         m_authorizedAccounts.insert(accountId);
         m_authorizationStatuses.insert(accountId, QStringLiteral("authorized"));
         m_previousAuthorizationStatuses.remove(accountId);
         m_pendingAuthorizationAccountId.clear();
-        clearError();
+        m_pendingAuthorizationClientId.clear();
+        if (cleanupWarning.isEmpty()) {
+            clearError();
+        } else {
+            setError(QStringLiteral("Gmail is authorized, but %1.").arg(cleanupWarning));
+        }
         emit accountsChanged();
     });
     connect(m_gmailOAuth, &GmailOAuthSession::authorizationFailed,
             this, [this](const QString &message) {
+        QString cleanupError;
         if (!m_pendingAuthorizationAccountId.isEmpty()) {
             const QString accountId = m_pendingAuthorizationAccountId;
+            const int index = indexForId(accountId);
+            if (index >= 0 && m_credentialVault) {
+                const QString pendingCredentialKind =
+                    CredentialVault::gmailRefreshTokenKind(m_pendingAuthorizationClientId);
+                if (activeGmailCredentialKind(m_accounts.at(index)) != pendingCredentialKind) {
+                    if (!m_credentialVault->remove(accountId, pendingCredentialKind, &cleanupError)) {
+                        if (cleanupError.isEmpty()) {
+                            cleanupError = QStringLiteral("the staged credential could not be removed");
+                        } else {
+                            cleanupError = QStringLiteral("the staged credential could not be removed: %1")
+                                               .arg(cleanupError);
+                        }
+                    }
+                }
+            }
             m_authorizationStatuses.insert(
                 accountId,
                 m_previousAuthorizationStatuses.take(accountId));
@@ -80,8 +171,13 @@ AccountManager::AccountManager(MailStore *store,
                 m_authorizationStatuses.insert(accountId, QStringLiteral("not-authorized"));
             }
             m_pendingAuthorizationAccountId.clear();
+            m_pendingAuthorizationClientId.clear();
         }
-        setError(message);
+        if (cleanupError.isEmpty()) {
+            setError(message);
+        } else {
+            setError(QStringLiteral("%1 Additionally, %2.").arg(message, cleanupError));
+        }
         emit accountsChanged();
     });
 }
@@ -115,6 +211,11 @@ QVariantList AccountManager::accounts() const
 QString AccountManager::lastError() const
 {
     return m_lastError;
+}
+
+bool AccountManager::gmailAuthorizationInProgress() const
+{
+    return !m_pendingAuthorizationAccountId.isEmpty();
 }
 
 QString AccountManager::initializationError() const
@@ -204,7 +305,7 @@ bool AccountManager::removeAccount(const QString &accountId)
             setError(QStringLiteral("Cannot remove Gmail without access to the secure credential store."));
             return false;
         }
-        if (!m_credentialVault->remove(account.id, QStringLiteral("gmail-refresh-token"), &error)) {
+        if (!m_credentialVault->removeAllForAccount(account.id, &error)) {
             const QString cleanupError = error.isEmpty()
                                              ? QStringLiteral("the secure store rejected credential removal")
                                              : error;
@@ -312,6 +413,11 @@ bool AccountManager::setDefaultFrom(const QString &accountId, const QString &ema
 
 bool AccountManager::authorizeGmail(const QString &accountId, const QString &clientId)
 {
+    if (gmailAuthorizationInProgress()) {
+        setError(QStringLiteral("A Gmail authorization is already active. Cancel it before starting another."));
+        return false;
+    }
+
     const int index = indexForId(accountId);
     if (index < 0 || m_accounts.at(index).provider != MailProvider::Gmail) {
         setError(QStringLiteral("Select a configured Gmail account first."));
@@ -319,15 +425,10 @@ bool AccountManager::authorizeGmail(const QString &accountId, const QString &cli
     }
     MailAccount &account = m_accounts[index];
     const QString requestedClientId = clientId.trimmed();
-    if (!requestedClientId.isEmpty() && requestedClientId != account.oauthClientId) {
-        const QString previousClientId = account.oauthClientId;
-        account.oauthClientId = requestedClientId;
-        if (!saveAccount(index)) {
-            account.oauthClientId = previousClientId;
-            return false;
-        }
-    }
-    if (account.oauthClientId.trimmed().isEmpty()) {
+    const QString authorizationClientId = requestedClientId.isEmpty()
+                                              ? account.oauthClientId.trimmed()
+                                              : requestedClientId;
+    if (authorizationClientId.isEmpty()) {
         setError(QStringLiteral("Enter a Google OAuth desktop client ID first."));
         return false;
     }
@@ -335,14 +436,16 @@ bool AccountManager::authorizeGmail(const QString &accountId, const QString &cli
     const QString previousStatus = m_authorizationStatuses.value(accountId, QStringLiteral("unchecked"));
     m_previousAuthorizationStatuses.insert(accountId, previousStatus);
     m_pendingAuthorizationAccountId = accountId;
+    m_pendingAuthorizationClientId = authorizationClientId;
     m_authorizationStatuses.insert(accountId, QStringLiteral("authorizing"));
     clearError();
     emit accountsChanged();
     QString error;
     if (!m_gmailOAuth->startAuthorization(accountId, account.email,
-                                          account.oauthClientId, &error)) {
+                                          authorizationClientId, &error)) {
         m_previousAuthorizationStatuses.remove(accountId);
         m_pendingAuthorizationAccountId.clear();
+        m_pendingAuthorizationClientId.clear();
         m_authorizationStatuses.insert(accountId, previousStatus);
         emit accountsChanged();
         setError(error);
@@ -364,6 +467,7 @@ void AccountManager::cancelGmailAuthorization(const QString &accountId)
         m_authorizationStatuses.insert(accountId, QStringLiteral("not-authorized"));
     }
     m_pendingAuthorizationAccountId.clear();
+    m_pendingAuthorizationClientId.clear();
     clearError();
     emit accountsChanged();
 }
@@ -420,7 +524,7 @@ void AccountManager::refreshAuthorizationStatus()
             result.accountId = account.id;
             QString refreshToken;
             result.succeeded = credentialVault->load(
-                account.id, QStringLiteral("gmail-refresh-token"),
+                account.id, activeGmailCredentialKind(account),
                 &refreshToken, &result.found, &result.error);
             result.found = result.found && !refreshToken.isEmpty();
             refreshToken.clear();

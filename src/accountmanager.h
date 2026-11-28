@@ -17,6 +17,8 @@ class AccountManager final : public QObject
     Q_OBJECT
     Q_PROPERTY(QVariantList accounts READ accounts NOTIFY accountsChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
+    Q_PROPERTY(bool gmailAuthorizationInProgress READ gmailAuthorizationInProgress
+               NOTIFY accountsChanged)
 
 public:
     AccountManager(MailStore *store, CredentialVault *credentialVault, QObject *parent = nullptr);
@@ -24,6 +26,7 @@ public:
 
     QVariantList accounts() const;
     QString lastError() const;
+    bool gmailAuthorizationInProgress() const;
     QString initializationError() const;
 
     Q_INVOKABLE QString addAccount(const QString &provider,
@@ -58,6 +61,7 @@ private:
     QHash<QString, QString> m_authorizationStatuses;
     QHash<QString, QString> m_previousAuthorizationStatuses;
     QString m_pendingAuthorizationAccountId;
+    QString m_pendingAuthorizationClientId;
     bool m_statusLookupInProgress = false;
     QString m_lastError;
     QString m_initializationError;

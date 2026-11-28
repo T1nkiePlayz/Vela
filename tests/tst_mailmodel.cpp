@@ -6,6 +6,7 @@
 #include "mailmodel.h"
 #include "mailstore.h"
 
+#include <QDesktopServices>
 #include <QDir>
 #include <QStandardPaths>
 #include <QSignalSpy>
@@ -62,6 +63,24 @@ public:
             credentials.remove(accountId + u'/' + kind);
         }
         return removeSucceeds;
+    }
+    bool removeAllForAccount(const QString &accountId, QString *error) override
+    {
+        if (!removeSucceeds) {
+            if (error) {
+                *error = QStringLiteral("Simulated keyring failure.");
+            }
+            return false;
+        }
+        const QString prefix = accountId + u'/';
+        for (auto it = credentials.begin(); it != credentials.end();) {
+            if (it.key().startsWith(prefix)) {
+                it = credentials.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return true;
     }
 };
 
@@ -124,6 +143,37 @@ private:
     QString m_userEmail;
     bool m_emailVerified = true;
     QString m_authorizationHeader;
+};
+
+class DesktopUrlCapture final : public QObject
+{
+    Q_OBJECT
+
+public:
+    int calls = 0;
+    QUrl lastUrl;
+
+public slots:
+    void handleUrl(const QUrl &url)
+    {
+        ++calls;
+        lastUrl = url;
+    }
+};
+
+class ScopedHttpsUrlHandler final
+{
+public:
+    explicit ScopedHttpsUrlHandler(DesktopUrlCapture *capture)
+    {
+        QDesktopServices::setUrlHandler(QStringLiteral("https"), capture,
+                                        "handleUrl");
+    }
+
+    ~ScopedHttpsUrlHandler()
+    {
+        QDesktopServices::unsetUrlHandler(QStringLiteral("https"));
+    }
 };
 
 bool deliverOAuthCallback(const QUrl &authorizationUrl)
@@ -382,6 +432,7 @@ private slots:
             QVERIFY2(store.loadAccounts(&accounts, &error), qPrintable(error));
             QCOMPARE(accounts.size(), 1);
             QCOMPARE(accounts.first().oauthClientId, clientId);
+            QCOMPARE(accounts.first().oauthCredentialClientId, QString{});
         }
     }
 
@@ -484,7 +535,7 @@ private slots:
         account.fromIdentities = {account.email};
         account.defaultFrom = account.email;
         QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
-        QVERIFY(vault.store(account.id, QStringLiteral("gmail-refresh-token"),
+        QVERIFY(vault.store(account.id, CredentialVault::legacyGmailRefreshTokenKind(),
                             QStringLiteral("fixture-only-token"), nullptr));
 
         AccountManager manager(&store, &vault);
@@ -493,6 +544,239 @@ private slots:
         manager.refreshAuthorizationStatus();
         QTRY_COMPARE(statusFinished.size(), 1);
         QCOMPARE(manager.accounts().first().toMap().value(QStringLiteral("authorized")).toBool(), true);
+    }
+
+    void gmailAuthorizationRejectsConcurrentAccountWithoutChangingActiveFlow()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        AccountManager manager(&store, &vault);
+        const QString firstAccountId = manager.addAccount(
+            QStringLiteral("gmail"), QStringLiteral("first@example.test"), QString{},
+            QStringLiteral("desktop-client-id"));
+        const QString secondAccountId = manager.addAccount(
+            QStringLiteral("gmail"), QStringLiteral("second@example.test"), QString{},
+            QStringLiteral("desktop-client-id"));
+        QVERIFY(!firstAccountId.isEmpty());
+        QVERIFY(!secondAccountId.isEmpty());
+        QSignalSpy statusFinished(&manager, &AccountManager::authorizationStatusCheckFinished);
+        manager.refreshAuthorizationStatus();
+        QTRY_COMPARE(statusFinished.size(), 1);
+        QCOMPARE(manager.accounts().at(0).toMap()
+                     .value(QStringLiteral("authorizationStatus")).toString(),
+                 QStringLiteral("not-authorized"));
+
+        DesktopUrlCapture capture;
+        ScopedHttpsUrlHandler urlHandler(&capture);
+        QVERIFY2(manager.authorizeGmail(firstAccountId, QStringLiteral("desktop-client-id")),
+                 qPrintable(manager.lastError()));
+        QTRY_COMPARE(capture.calls, 1);
+        QCOMPARE(capture.lastUrl.host(), QStringLiteral("accounts.google.com"));
+        QVERIFY(manager.gmailAuthorizationInProgress());
+
+        QVERIFY(!manager.authorizeGmail(secondAccountId, QStringLiteral("desktop-client-id")));
+        QVERIFY(manager.lastError().contains(QStringLiteral("already active")));
+        QCOMPARE(manager.accounts().at(0).toMap()
+                     .value(QStringLiteral("authorizationStatus")).toString(),
+                 QStringLiteral("authorizing"));
+        QCOMPARE(manager.accounts().at(1).toMap()
+                     .value(QStringLiteral("authorizationStatus")).toString(),
+                 QStringLiteral("not-authorized"));
+
+        manager.cancelGmailAuthorization(firstAccountId);
+        QVERIFY(!manager.gmailAuthorizationInProgress());
+        QCOMPARE(manager.accounts().at(0).toMap()
+                     .value(QStringLiteral("authorizationStatus")).toString(),
+                 QStringLiteral("not-authorized"));
+
+        QVERIFY2(manager.authorizeGmail(firstAccountId, QStringLiteral("desktop-client-id")),
+                 qPrintable(manager.lastError()));
+        QTRY_COMPARE(capture.calls, 2);
+        QVERIFY(manager.gmailAuthorizationInProgress());
+        manager.cancelGmailAuthorization(firstAccountId);
+        QVERIFY(!manager.gmailAuthorizationInProgress());
+    }
+
+    void changingGmailClientIdIsCommittedOnlyAfterAuthorizationSucceeds()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString databasePath = directory.filePath(QStringLiteral("mail.sqlite3"));
+        const QString accountId = QStringLiteral("existing-gmail-account");
+        const QString oldClientId = QStringLiteral("old-desktop-client");
+        const QString newClientId = QStringLiteral("new-desktop-client");
+        FakeCredentialVault vault;
+
+        {
+            MailStore store;
+            QString error;
+            QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+            MailAccount account;
+            account.id = accountId;
+            account.provider = MailProvider::Gmail;
+            account.email = QStringLiteral("owner@example.test");
+            account.oauthClientId = oldClientId;
+            account.fromIdentities = {account.email};
+            account.defaultFrom = account.email;
+            QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+            QVERIFY(vault.store(accountId, CredentialVault::legacyGmailRefreshTokenKind(),
+                                QStringLiteral("existing-refresh-token"), &error));
+
+            AccountManager manager(&store, &vault);
+            QSignalSpy statusFinished(&manager, &AccountManager::authorizationStatusCheckFinished);
+            manager.refreshAuthorizationStatus();
+            QTRY_COMPARE(statusFinished.size(), 1);
+            QCOMPARE(manager.accounts().first().toMap()
+                         .value(QStringLiteral("authorizationStatus")).toString(),
+                     QStringLiteral("authorized"));
+
+            DesktopUrlCapture capture;
+            ScopedHttpsUrlHandler urlHandler(&capture);
+            QVERIFY2(manager.authorizeGmail(accountId, newClientId), qPrintable(manager.lastError()));
+            QTRY_COMPARE(capture.calls, 1);
+
+            QList<MailAccount> pendingAccounts;
+            QVERIFY2(store.loadAccounts(&pendingAccounts, &error), qPrintable(error));
+            QCOMPARE(pendingAccounts.first().oauthClientId, oldClientId);
+            QCOMPARE(pendingAccounts.first().oauthCredentialClientId, QString{});
+
+            manager.cancelGmailAuthorization(accountId);
+            QCOMPARE(manager.accounts().first().toMap()
+                         .value(QStringLiteral("authorizationStatus")).toString(),
+                     QStringLiteral("authorized"));
+        }
+
+        {
+            MailStore store;
+            QString error;
+            QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+            QList<MailAccount> accounts;
+            QVERIFY2(store.loadAccounts(&accounts, &error), qPrintable(error));
+            QCOMPARE(accounts.size(), 1);
+            QCOMPARE(accounts.first().oauthClientId, oldClientId);
+            QCOMPARE(accounts.first().oauthCredentialClientId, QString{});
+
+            AccountManager manager(&store, &vault);
+            QSignalSpy statusFinished(&manager, &AccountManager::authorizationStatusCheckFinished);
+            manager.refreshAuthorizationStatus();
+            QTRY_COMPARE(statusFinished.size(), 1);
+            QCOMPARE(manager.accounts().first().toMap()
+                         .value(QStringLiteral("authorizationStatus")).toString(),
+                     QStringLiteral("authorized"));
+            QCOMPARE(vault.credentials.value(
+                         accountId + u'/' + CredentialVault::legacyGmailRefreshTokenKind()),
+                     QStringLiteral("existing-refresh-token"));
+            QVERIFY(!vault.credentials.contains(
+                accountId + u'/' + CredentialVault::gmailRefreshTokenKind(newClientId)));
+        }
+    }
+
+    void failedGmailClientIdPersistenceKeepsExistingCredentialPairing()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString databasePath = directory.filePath(QStringLiteral("mail.sqlite3"));
+        const QString accountId = QStringLiteral("existing-gmail-account");
+        const QString oldClientId = QStringLiteral("old-desktop-client");
+        const QString newClientId = QStringLiteral("new-desktop-client");
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+        MailAccount account;
+        account.id = accountId;
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+        account.oauthClientId = oldClientId;
+        account.fromIdentities = {account.email};
+        account.defaultFrom = account.email;
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+
+        const QString triggerConnectionName = QStringLiteral("reject-oauth-client-update");
+        {
+            QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                               triggerConnectionName);
+            database.setDatabaseName(databasePath);
+            QVERIFY(database.open());
+            QSqlQuery query(database);
+            QVERIFY(query.exec(QStringLiteral(
+                "CREATE TRIGGER reject_oauth_client_change "
+                "BEFORE UPDATE OF oauth_client_id ON accounts "
+                "WHEN OLD.oauth_client_id <> NEW.oauth_client_id "
+                "BEGIN SELECT RAISE(FAIL, 'test client ID save failure'); END")));
+            database.close();
+        }
+        QSqlDatabase::removeDatabase(triggerConnectionName);
+
+        FakeCredentialVault vault;
+        QVERIFY(vault.store(accountId, CredentialVault::legacyGmailRefreshTokenKind(),
+                            QStringLiteral("existing-refresh-token"), &error));
+        AccountManager manager(&store, &vault);
+        QSignalSpy statusFinished(&manager, &AccountManager::authorizationStatusCheckFinished);
+        manager.refreshAuthorizationStatus();
+        QTRY_COMPARE(statusFinished.size(), 1);
+        QCOMPARE(manager.accounts().first().toMap()
+                     .value(QStringLiteral("authorizationStatus")).toString(),
+                 QStringLiteral("authorized"));
+
+        DesktopUrlCapture capture;
+        ScopedHttpsUrlHandler urlHandler(&capture);
+        QVERIFY2(manager.authorizeGmail(accountId, newClientId), qPrintable(manager.lastError()));
+        QTRY_COMPARE(capture.calls, 1);
+        const QString pendingKind = CredentialVault::gmailRefreshTokenKind(newClientId);
+        QVERIFY(vault.store(accountId, pendingKind, QStringLiteral("staged-refresh-token"), &error));
+
+        GmailOAuthSession *session = manager.findChild<GmailOAuthSession *>();
+        QVERIFY(session);
+        emit session->accountAuthorized(accountId);
+        session->cancel();
+
+        QVERIFY(!manager.gmailAuthorizationInProgress());
+        QVERIFY(manager.lastError().contains(QStringLiteral("could not save the client configuration")));
+        QList<MailAccount> savedAccounts;
+        QVERIFY2(store.loadAccounts(&savedAccounts, &error), qPrintable(error));
+        QCOMPARE(savedAccounts.first().oauthClientId, oldClientId);
+        QCOMPARE(savedAccounts.first().oauthCredentialClientId, QString{});
+        QCOMPARE(vault.credentials.value(
+                     accountId + u'/' + CredentialVault::legacyGmailRefreshTokenKind()),
+                 QStringLiteral("existing-refresh-token"));
+        QVERIFY(!vault.credentials.contains(accountId + u'/' + pendingKind));
+
+        const QString dropTriggerConnectionName = QStringLiteral("remove-oauth-client-update-guard");
+        {
+            QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                               dropTriggerConnectionName);
+            database.setDatabaseName(databasePath);
+            QVERIFY(database.open());
+            QSqlQuery query(database);
+            QVERIFY(query.exec(QStringLiteral("DROP TRIGGER reject_oauth_client_change")));
+            database.close();
+        }
+        QSqlDatabase::removeDatabase(dropTriggerConnectionName);
+
+        QVERIFY2(manager.authorizeGmail(accountId, newClientId), qPrintable(manager.lastError()));
+        QTRY_COMPARE(capture.calls, 2);
+        QVERIFY(vault.store(accountId, pendingKind, QStringLiteral("new-refresh-token"), &error));
+        emit session->accountAuthorized(accountId);
+        session->cancel();
+
+        QVERIFY(!manager.gmailAuthorizationInProgress());
+        QVERIFY(manager.lastError().isEmpty());
+        QVERIFY2(store.loadAccounts(&savedAccounts, &error), qPrintable(error));
+        QCOMPARE(savedAccounts.first().oauthClientId, newClientId);
+        QCOMPARE(savedAccounts.first().oauthCredentialClientId, newClientId);
+        QVERIFY(!vault.credentials.contains(
+            accountId + u'/' + CredentialVault::legacyGmailRefreshTokenKind()));
+        QCOMPARE(vault.credentials.value(accountId + u'/' + pendingKind),
+                 QStringLiteral("new-refresh-token"));
+        QVERIFY(vault.store(accountId,
+                            CredentialVault::gmailRefreshTokenKind(QStringLiteral("older-client")),
+                            QStringLiteral("orphaned-refresh-token"), &error));
+        QVERIFY(manager.removeAccount(accountId));
+        QVERIFY(vault.credentials.isEmpty());
     }
 
     void versionOneAccountsMigratePrimarySenderIdentity()
@@ -561,6 +845,47 @@ private slots:
         QVERIFY2(store.loadAccounts(&accounts, &error), qPrintable(error));
         QCOMPARE(accounts.size(), 1);
         QCOMPARE(accounts.first().oauthClientId, QString{});
+        QCOMPARE(accounts.first().oauthCredentialClientId, QString{});
+    }
+
+    void versionThreeAccountsMigrateOAuthCredentialPairing()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString databasePath = directory.filePath(QStringLiteral("mail.sqlite3"));
+        const QString connectionName = QStringLiteral("version-three-schema");
+        {
+            QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                               connectionName);
+            database.setDatabaseName(databasePath);
+            QVERIFY(database.open());
+            QSqlQuery query(database);
+            QVERIFY(query.exec(QStringLiteral(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY NOT NULL, provider TEXT NOT NULL, "
+                "email TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', "
+                "oauth_client_id TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, "
+                "created_at TEXT NOT NULL, UNIQUE(provider, email))")));
+            QVERIFY(query.exec(QStringLiteral(
+                "CREATE TABLE account_identities (account_id TEXT NOT NULL, email TEXT NOT NULL, "
+                "is_default INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(account_id, email))")));
+            QVERIFY(query.exec(QStringLiteral(
+                "INSERT INTO accounts VALUES ('existing', 'gmail', 'owner@example.test', "
+                "'Owner', 'existing-client-id', 1, '2026-01-01')")));
+            QVERIFY(query.exec(QStringLiteral(
+                "INSERT INTO account_identities VALUES ('existing', 'owner@example.test', 1, 0)")));
+            QVERIFY(query.exec(QStringLiteral("PRAGMA user_version=3")));
+            database.close();
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+        QList<MailAccount> accounts;
+        QVERIFY2(store.loadAccounts(&accounts, &error), qPrintable(error));
+        QCOMPARE(accounts.size(), 1);
+        QCOMPARE(accounts.first().oauthClientId, QStringLiteral("existing-client-id"));
+        QCOMPARE(accounts.first().oauthCredentialClientId, QString{});
     }
 
     void gmailAuthorizationUsesLoopbackAndPkce()
@@ -619,6 +944,19 @@ private slots:
         QVERIFY(!session.isListening());
     }
 
+    void gmailIdentityVerifierRejectsNonLoopbackHttpBeforeRequest()
+    {
+        GmailIdentityVerifier verifier(
+            QUrl(QStringLiteral("http://userinfo.example.invalid/v1/userinfo")));
+        QSignalSpy failed(&verifier, &GmailIdentityVerifier::verificationFailed);
+
+        QVERIFY(!verifier.verify(QStringLiteral("fixture-access-token"),
+                                 QStringLiteral("owner@example.test")));
+        QCOMPARE(failed.size(), 1);
+        QVERIFY(failed.constFirst().constFirst().toString()
+                    .contains(QStringLiteral("HTTPS or loopback")));
+    }
+
     void gmailAuthorizationSavesTokenOnlyForVerifiedMatchingMailbox()
     {
         MockOAuthServer server(QStringLiteral("owner@example.test"));
@@ -643,7 +981,9 @@ private slots:
         QVERIFY(deliverOAuthCallback(authorizationUrl.constFirst().constFirst().toUrl()));
         QTRY_COMPARE(authorized.size(), 1);
         QCOMPARE(failed.size(), 0);
-        QCOMPARE(vault.credentials.value(QStringLiteral("gmail-account/gmail-refresh-token")),
+        QCOMPARE(vault.credentials.value(
+                     QStringLiteral("gmail-account/")
+                         + CredentialVault::gmailRefreshTokenKind(QStringLiteral("fixture-client-id"))),
                  QStringLiteral("fixture-refresh-token"));
         QCOMPARE(server.authorizationHeader(), QStringLiteral("Bearer fixture-access-token"));
     }
@@ -673,7 +1013,7 @@ private slots:
         QTRY_COMPARE(failed.size(), 1);
         QCOMPARE(authorized.size(), 0);
         QVERIFY(failed.constFirst().constFirst().toString().contains(QStringLiteral("does not match")));
-        QVERIFY(!vault.credentials.contains(QStringLiteral("gmail-account/gmail-refresh-token")));
+        QVERIFY(vault.credentials.isEmpty());
     }
 
     void gmailAuthorizationRejectsUnverifiedMailboxWithoutSavingToken()
@@ -701,14 +1041,14 @@ private slots:
         QTRY_COMPARE(failed.size(), 1);
         QCOMPARE(authorized.size(), 0);
         QVERIFY(failed.constFirst().constFirst().toString().contains(QStringLiteral("verified email")));
-        QVERIFY(!vault.credentials.contains(QStringLiteral("gmail-account/gmail-refresh-token")));
+        QVERIFY(vault.credentials.isEmpty());
     }
 
     void credentialVaultRejectsInvalidIdentifiersWithoutKeyringAccess()
     {
         SecretServiceCredentialVault vault;
         QString error;
-        QVERIFY(!vault.store(QString{}, QStringLiteral("gmail-refresh-token"),
+        QVERIFY(!vault.store(QString{}, CredentialVault::legacyGmailRefreshTokenKind(),
                              QStringLiteral("not-a-real-credential"), &error));
         QVERIFY(!error.isEmpty());
     }

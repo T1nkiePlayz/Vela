@@ -7,6 +7,9 @@ class CredentialVault
 public:
     virtual ~CredentialVault() = default;
 
+    static QString gmailRefreshTokenKind(const QString &clientId);
+    static QString legacyGmailRefreshTokenKind();
+
     virtual bool store(const QString &accountId,
                        const QString &kind,
                        const QString &secret,
@@ -19,6 +22,8 @@ public:
     virtual bool remove(const QString &accountId,
                         const QString &kind,
                         QString *error = nullptr) = 0;
+    virtual bool removeAllForAccount(const QString &accountId,
+                                     QString *error = nullptr) = 0;
 };
 
 class SecretServiceCredentialVault final : public CredentialVault
@@ -36,4 +41,6 @@ public:
     bool remove(const QString &accountId,
                 const QString &kind,
                 QString *error = nullptr) override;
+    bool removeAllForAccount(const QString &accountId,
+                             QString *error = nullptr) override;
 };

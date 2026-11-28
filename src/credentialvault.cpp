@@ -2,6 +2,8 @@
 
 #include "credentialvault.h"
 
+#include <QCryptographicHash>
+
 #include <memory>
 
 namespace {
@@ -41,6 +43,21 @@ QString errorText(GError *error)
 }
 
 } // namespace
+
+QString CredentialVault::gmailRefreshTokenKind(const QString &clientId)
+{
+    if (clientId.trimmed().isEmpty()) {
+        return {};
+    }
+    const QByteArray digest = QCryptographicHash::hash(
+        clientId.trimmed().toUtf8(), QCryptographicHash::Sha256).toHex();
+    return QStringLiteral("gmail-refresh-token-client-%1").arg(QString::fromLatin1(digest));
+}
+
+QString CredentialVault::legacyGmailRefreshTokenKind()
+{
+    return QStringLiteral("gmail-refresh-token");
+}
 
 bool SecretServiceCredentialVault::store(const QString &accountId,
                                          const QString &kind,
@@ -140,6 +157,35 @@ bool SecretServiceCredentialVault::remove(const QString &accountId,
         &serviceError,
         "account_id", id.constData(),
         "kind", type.constData(),
+        nullptr);
+    if (!removed && serviceError) {
+        if (error) {
+            *error = errorText(serviceError);
+        } else {
+            g_error_free(serviceError);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool SecretServiceCredentialVault::removeAllForAccount(const QString &accountId,
+                                                       QString *error)
+{
+    if (accountId.trimmed().isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("Credential account ID must not be empty.");
+        }
+        return false;
+    }
+
+    const QByteArray id = accountId.toUtf8();
+    GError *serviceError = nullptr;
+    const gboolean removed = secret_password_clear_sync(
+        credentialSchema(),
+        nullptr,
+        &serviceError,
+        "account_id", id.constData(),
         nullptr);
     if (!removed && serviceError) {
         if (error) {

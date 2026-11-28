@@ -1,5 +1,6 @@
 #include "gmailidentityverifier.h"
 
+#include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
@@ -11,6 +12,15 @@ namespace {
 const QUrl defaultUserInfoEndpoint{
     QStringLiteral("https://openidconnect.googleapis.com/v1/userinfo")
 };
+
+bool isLoopbackHost(const QString &host)
+{
+    if (host.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    QHostAddress address;
+    return address.setAddress(host) && address.isLoopback();
+}
 
 } // namespace
 
@@ -27,11 +37,16 @@ bool GmailIdentityVerifier::verify(const QString &accessToken, const QString &ex
         emit verificationFailed(QStringLiteral("A Google account verification is already in progress."));
         return false;
     }
+    const QString scheme = m_userInfoEndpoint.scheme();
+    const bool secureEndpoint =
+        scheme.compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0;
+    const bool loopbackHttpEndpoint =
+        scheme.compare(QStringLiteral("http"), Qt::CaseInsensitive) == 0
+        && isLoopbackHost(m_userInfoEndpoint.host());
     if (accessToken.isEmpty() || expectedEmail.trimmed().isEmpty()
-        || !m_userInfoEndpoint.isValid()
-        || (m_userInfoEndpoint.scheme() != QStringLiteral("https")
-            && m_userInfoEndpoint.scheme() != QStringLiteral("http"))) {
-        emit verificationFailed(QStringLiteral("Google account verification requires a valid token, mailbox, and userinfo endpoint."));
+        || !m_userInfoEndpoint.isValid() || m_userInfoEndpoint.host().isEmpty()
+        || (!secureEndpoint && !loopbackHttpEndpoint)) {
+        emit verificationFailed(QStringLiteral("Google account verification requires a valid token, mailbox, and HTTPS or loopback userinfo endpoint."));
         return false;
     }
 
@@ -73,8 +88,7 @@ bool GmailIdentityVerifier::verify(const QString &accessToken, const QString &ex
         }
         if (verifiedEmail.compare(expectedEmail.trimmed(), Qt::CaseInsensitive) != 0) {
             emit verificationFailed(
-                QStringLiteral("The Google account %1 does not match the Vela account %2. No new credential was saved.")
-                    .arg(verifiedEmail, expectedEmail.trimmed()));
+                QStringLiteral("The Google account selected in the browser does not match this Vela account. No new credential was saved."));
             return;
         }
 

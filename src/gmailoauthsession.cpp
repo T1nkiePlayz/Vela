@@ -9,8 +9,6 @@
 
 namespace {
 
-const QString refreshTokenKind{QStringLiteral("gmail-refresh-token")};
-
 class ResettableAuthorizationCodeFlow final : public QOAuth2AuthorizationCodeFlow
 {
 public:
@@ -105,8 +103,9 @@ bool GmailOAuthSession::startAuthorization(const QString &accountId,
 
     m_accountId = accountId.trimmed();
     m_expectedEmail = expectedEmail.trimmed();
+    m_clientId = clientId.trimmed();
     m_authorizationActive = true;
-    m_flow->setClientIdentifier(clientId.trimmed());
+    m_flow->setClientIdentifier(m_clientId);
     m_flow->grant();
     return true;
 }
@@ -117,6 +116,7 @@ void GmailOAuthSession::cancel()
     m_replyHandler->close();
     m_accountId.clear();
     m_expectedEmail.clear();
+    m_clientId.clear();
     m_authorizationActive = false;
     static_cast<ResettableAuthorizationCodeFlow *>(m_flow)->reset();
 }
@@ -154,7 +154,9 @@ void GmailOAuthSession::finishAuthorization(const QString &verifiedEmail)
     }
 
     QString error;
-    if (!m_credentialVault->store(m_accountId, refreshTokenKind, refreshToken, &error)) {
+    if (!m_credentialVault->store(m_accountId,
+                                  CredentialVault::gmailRefreshTokenKind(m_clientId),
+                                  refreshToken, &error)) {
         failAuthorization(QStringLiteral("Cannot securely save the Gmail refresh token: %1").arg(error));
         return;
     }
@@ -164,6 +166,7 @@ void GmailOAuthSession::finishAuthorization(const QString &verifiedEmail)
     m_authorizationActive = false;
     m_expectedEmail.clear();
     m_accountId.clear();
+    m_clientId.clear();
     emit accountAuthorized(accountId);
     static_cast<ResettableAuthorizationCodeFlow *>(m_flow)->reset();
 }
@@ -178,6 +181,7 @@ void GmailOAuthSession::failAuthorization(const QString &message)
     m_authorizationActive = false;
     m_accountId.clear();
     m_expectedEmail.clear();
+    m_clientId.clear();
     static_cast<ResettableAuthorizationCodeFlow *>(m_flow)->reset();
     emit authorizationFailed(message);
 }

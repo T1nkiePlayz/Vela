@@ -51,5 +51,6 @@ private:
     GmailIdentityVerifier *m_identityVerifier = nullptr;
     QString m_accountId;
     QString m_expectedEmail;
+    QString m_clientId;
     bool m_authorizationActive = false;
 };

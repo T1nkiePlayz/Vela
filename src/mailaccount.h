@@ -14,6 +14,7 @@ struct MailAccount {
     QString email;
     QString displayName;
     QString oauthClientId;
+    QString oauthCredentialClientId;
     QStringList fromIdentities;
     QString defaultFrom;
     bool enabled = true;

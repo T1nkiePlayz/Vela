@@ -1066,6 +1066,7 @@ ApplicationWindow {
                                             Button {
                                                 text: "Authorize"
                                                 enabled: gmailClientId.text.trim().length > 0
+                                                         && !accountManager.gmailAuthorizationInProgress
                                                 onClicked: accountManager.authorizeGmail(
                                                                accountCard.modelData.id, gmailClientId.text.trim())
                                             }
@@ -1257,7 +1258,7 @@ ApplicationWindow {
                             spacing: 12
                             Text {
                                 Layout.fillWidth: true
-                                text: "This removes the account settings from Vela and removes its saved Gmail refresh token from your desktop keyring. It does not delete any mail from the provider."
+                                text: "This removes the account settings from Vela and any Vela-stored credentials (including a Gmail refresh token, if present). It does not delete any mail from the provider."
                                 color: ink
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
