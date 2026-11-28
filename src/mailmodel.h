@@ -4,6 +4,8 @@
 #include <QVariantMap>
 #include <QVector>
 
+class MailStore;
+
 class MailModel final : public QAbstractListModel
 {
     Q_OBJECT
@@ -30,7 +32,7 @@ public:
     };
     Q_ENUM(Role)
 
-    explicit MailModel(QObject *parent = nullptr);
+    explicit MailModel(MailStore *store = nullptr, QObject *parent = nullptr);
 
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
@@ -38,6 +40,7 @@ public:
 
     QString folder() const;
     QString searchText() const;
+    QString initializationError() const;
     QVariantMap selectedMessage() const;
     int unreadCount() const;
     Q_INVOKABLE int unreadForFolder(const QString &folder) const;
@@ -55,6 +58,7 @@ signals:
     void selectedMessageChanged();
     void unreadCountChanged();
     void visibleCountChanged();
+    void storageError(const QString &message);
 
 private:
     struct Message {
@@ -76,10 +80,14 @@ private:
     void rebuildVisibleRows();
     int indexForId(const QString &id) const;
     QVariantMap toVariantMap(const Message &message) const;
+    Message fromVariantMap(const QVariantMap &message) const;
+    bool persistMessage(int index);
 
+    MailStore *m_store = nullptr;
     QVector<Message> m_messages;
     QVector<int> m_visibleRows;
     QString m_folder = QStringLiteral("inbox");
     QString m_searchText;
     QString m_selectedId;
+    QString m_initializationError;
 };

@@ -7,10 +7,10 @@ reader, search, starring and composing.
 ## Build
 
 Supported toolchain: CMake 3.21 or newer, Qt 6.8 up to (but not including) Qt 7,
-and a C++20 compiler (GCC 11+ or Clang 14+). Install Qt Core, Gui, Quick and
-Quick Controls 2 development packages; Qt Test is also needed when building
-tests. The initial project build was verified with Qt 6.12.1, GCC 16.2.1 and
-CMake 4.5.1.
+and a C++20 compiler (GCC 11+ or Clang 14+). Install Qt Core, Gui, Quick, Quick Controls 2 and Sql development packages;
+Qt Test is also needed when building tests. On Arch/CachyOS these are provided
+by `base-devel`, `cmake`, `qt6-base` and `qt6-declarative`. The initial project
+build was verified with Qt 6.12.1, GCC 16.2.1 and CMake 4.5.1.
 
 ```sh
 cmake --preset release
@@ -44,13 +44,17 @@ XDG-resolved `~/.config/vela`, `~/.local/share/vela` and `~/.cache/vela`
 directories. Package upgrades and uninstalls leave those per-user directories
 alone.
 
-## Prototype status
+## Current functionality
 
-The current mailbox uses in-memory sample messages. Sending from the compose
-window adds a local sample item to Sent; it does not contact a mail server.
-There is no account connection, credential storage, background sync, desktop
-notification or on-disk mail cache yet. No account credentials are needed to
-build or explore this prototype.
+The app seeds a local SQLite mail cache with sample messages on first launch.
+Read/star state and locally composed Sent items survive restarts. This is
+device-local data only: compose does not contact a mail server, and the sample
+messages are not real account mail. The cache currently has no retention/purge
+UI, and its content is not encrypted.
+
+There is not yet a provider connection, credential storage, background sync,
+tray lifecycle or desktop notification. No account credentials are needed to
+build or explore the current milestone.
 
 The interface follows the active system palette by default. Use the appearance
 control in the top bar to switch to a light palette or the optional Catppuccin

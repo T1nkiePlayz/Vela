@@ -10,7 +10,7 @@ set(CMAKE_AUTOUIC ON)
 
 include(CTest)
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2 Sql)
 if(BUILD_TESTING)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
 endif()
@@ -24,6 +24,8 @@ qt_add_executable(vela
     src/main.cpp
     src/app_paths.cpp
     src/app_paths.h
+    src/mailstore.cpp
+    src/mailstore.h
     src/mailmodel.cpp
     src/mailmodel.h
 )
@@ -40,6 +42,7 @@ target_link_libraries(vela PRIVATE
     Qt6::Gui
     Qt6::Quick
     Qt6::QuickControls2
+    Qt6::Sql
 )
 target_compile_definitions(vela PRIVATE VELA_VERSION="${PROJECT_VERSION}")
 
@@ -52,11 +55,13 @@ if(BUILD_TESTING)
         tests/tst_mailmodel.cpp
         src/app_paths.cpp
         src/app_paths.h
+        src/mailstore.cpp
+        src/mailstore.h
         src/mailmodel.cpp
         src/mailmodel.h
     )
     target_include_directories(tst_mailmodel PRIVATE src)
-    target_link_libraries(tst_mailmodel PRIVATE Qt6::Core Qt6::Test)
+    target_link_libraries(tst_mailmodel PRIVATE Qt6::Core Qt6::Sql Qt6::Test)
     add_test(NAME mailmodel COMMAND tst_mailmodel)
 endif()
 

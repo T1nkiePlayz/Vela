@@ -1,8 +1,10 @@
 #include "mailmodel.h"
 #include "app_paths.h"
+#include "mailstore.h"
 
 #include <QGuiApplication>
 #include <QFile>
+#include <QDir>
 #include <QUrl>
 #include <QQmlError>
 #include <QQmlApplicationEngine>
@@ -21,7 +23,22 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    MailModel mailbox;
+    MailStore store;
+    QString storeError;
+    const QString databasePath = QDir(AppPaths::dataDirectory()).filePath(QStringLiteral("mail.sqlite3"));
+    if (!store.open(databasePath, &storeError)) {
+        std::fprintf(stderr, "%s\n", qPrintable(storeError));
+        return 1;
+    }
+
+    MailModel mailbox(&store);
+    if (!mailbox.initializationError().isEmpty()) {
+        std::fprintf(stderr, "%s\n", qPrintable(mailbox.initializationError()));
+        return 1;
+    }
+    QObject::connect(&mailbox, &MailModel::storageError, &app, [](const QString &message) {
+        std::fprintf(stderr, "Vela storage error: %s\n", qPrintable(message));
+    });
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("mailbox"), &mailbox);
     QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine,

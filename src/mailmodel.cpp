@@ -1,10 +1,12 @@
 #include "mailmodel.h"
+#include "mailstore.h"
 
 #include <QDateTime>
 #include <QSet>
 
-MailModel::MailModel(QObject *parent)
+MailModel::MailModel(MailStore *store, QObject *parent)
     : QAbstractListModel(parent)
+    , m_store(store)
 {
     m_messages = {
         {
@@ -121,6 +123,32 @@ MailModel::MailModel(QObject *parent)
         }
     };
 
+    if (m_store) {
+        QList<QVariantMap> storedMessages;
+        QString error;
+        if (!m_store->loadMessages(&storedMessages, &error)) {
+            m_initializationError = error;
+            return;
+        }
+        if (storedMessages.isEmpty()) {
+            QList<QVariantMap> samples;
+            samples.reserve(m_messages.size());
+            for (const Message &message : m_messages) {
+                samples.append(toVariantMap(message));
+            }
+            if (!m_store->saveMessages(samples, &error)) {
+                m_initializationError = error;
+                return;
+            }
+        } else {
+            m_messages.clear();
+            m_messages.reserve(storedMessages.size());
+            for (const QVariantMap &message : storedMessages) {
+                m_messages.append(fromVariantMap(message));
+            }
+        }
+    }
+
     m_selectedId = QStringLiteral("maya-launch");
     rebuildVisibleRows();
 }
@@ -180,6 +208,11 @@ QString MailModel::folder() const
 QString MailModel::searchText() const
 {
     return m_searchText;
+}
+
+QString MailModel::initializationError() const
+{
+    return m_initializationError;
 }
 
 QVariantMap MailModel::selectedMessage() const
@@ -245,6 +278,10 @@ void MailModel::openMessage(const QString &id)
     Message &message = m_messages[index];
     if (message.unread) {
         message.unread = false;
+        if (!persistMessage(index)) {
+            message.unread = true;
+            return;
+        }
         const int visibleIndex = m_visibleRows.indexOf(index);
         if (visibleIndex >= 0) {
             emit dataChanged(this->index(visibleIndex), this->index(visibleIndex), {UnreadRole});
@@ -272,6 +309,10 @@ void MailModel::toggleStar(const QString &id)
     }
 
     m_messages[index].starred = !m_messages.at(index).starred;
+    if (!persistMessage(index)) {
+        m_messages[index].starred = !m_messages.at(index).starred;
+        return;
+    }
     const int visibleIndex = m_visibleRows.indexOf(index);
     if (visibleIndex >= 0) {
         emit dataChanged(this->index(visibleIndex), this->index(visibleIndex), {StarredRole});
@@ -310,6 +351,10 @@ void MailModel::sendMessage(const QString &to, const QString &subject, const QSt
         false,
         false
     });
+    if (!persistMessage(0)) {
+        m_messages.removeFirst();
+        return;
+    }
     m_selectedId = id;
     rebuildVisibleRows();
     emit selectedMessageChanged();
@@ -380,4 +425,36 @@ QVariantMap MailModel::toVariantMap(const Message &message) const
         {QStringLiteral("avatarColor"), message.avatarColor},
         {QStringLiteral("messageFolder"), message.folder}
     };
+}
+
+MailModel::Message MailModel::fromVariantMap(const QVariantMap &message) const
+{
+    return {
+        message.value(QStringLiteral("messageId")).toString(),
+        message.value(QStringLiteral("sender")).toString(),
+        message.value(QStringLiteral("address")).toString(),
+        message.value(QStringLiteral("initials")).toString(),
+        message.value(QStringLiteral("subject")).toString(),
+        message.value(QStringLiteral("preview")).toString(),
+        message.value(QStringLiteral("body")).toString(),
+        message.value(QStringLiteral("time")).toString(),
+        message.value(QStringLiteral("messageFolder")).toString(),
+        message.value(QStringLiteral("avatarColor")).toString(),
+        message.value(QStringLiteral("unread")).toBool(),
+        message.value(QStringLiteral("starred")).toBool()
+    };
+}
+
+bool MailModel::persistMessage(int index)
+{
+    if (!m_store) {
+        return true;
+    }
+
+    QString error;
+    if (m_store->saveMessage(toVariantMap(m_messages.at(index)), index, &error)) {
+        return true;
+    }
+    emit storageError(error);
+    return false;
 }

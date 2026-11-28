@@ -1,0 +1,28 @@
+#pragma once
+
+#include <QList>
+#include <QSqlDatabase>
+#include <QString>
+#include <QVariantMap>
+
+class MailStore final
+{
+public:
+    MailStore() = default;
+    ~MailStore();
+
+    MailStore(const MailStore &) = delete;
+    MailStore &operator=(const MailStore &) = delete;
+
+    bool open(const QString &databasePath, QString *error = nullptr);
+    bool loadMessages(QList<QVariantMap> *messages, QString *error = nullptr) const;
+    bool saveMessages(const QList<QVariantMap> &messages, QString *error = nullptr);
+    bool saveMessage(const QVariantMap &message, int sortOrder, QString *error = nullptr);
+
+private:
+    bool initializeSchema(QString *error);
+    bool insertOrUpdateMessage(const QVariantMap &message, int sortOrder, QString *error);
+
+    QString m_connectionName;
+    QSqlDatabase m_database;
+};
