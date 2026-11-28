@@ -60,6 +60,12 @@ These features are not currently available; do not assume that a missing
 feature is handled in the background. The local SQLite cache is also not
 encrypted; this is a current limitation, not a stated roadmap item.
 
+## Background sync process
+
+Sync runs in `veladaemon`, a small headless process the app starts on demand.
+It keeps syncing after the window closes; there is no tray or Quit control
+for it yet, so stop it with `pkill veladaemon`.
+
 ## Screenshots
 
 Screenshots are forthcoming once the interface is finalized. No screenshots

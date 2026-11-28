@@ -1,0 +1,44 @@
+#pragma once
+
+#include "synccontroller.h"
+
+#include <QObject>
+#include <QTimer>
+
+class QLocalSocket;
+
+// UI side of the daemon channel. Mirrors the parts of SyncManager the UI uses.
+class DaemonLink final : public QObject, public SyncController
+{
+    Q_OBJECT
+    Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
+
+public:
+    explicit DaemonLink(QObject *parent = nullptr);
+    ~DaemonLink() override;
+
+    QString status() const { return m_status; }
+    bool busy() const { return m_busy; }
+
+    Q_INVOKABLE void syncNow();
+    void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
+    void cancelAccountSync(const QString &accountId) override;
+    void pruneAccountTokens();
+
+signals:
+    void statusChanged();
+    void messagesUpdated();
+    void fullBodyFetched(const QString &messageId, const QString &plainText, const QString &error);
+
+private:
+    void connectToDaemon();
+    void send(const QJsonObject &message);
+    void onReadyRead();
+
+    QLocalSocket *m_socket;
+    QTimer m_retry;
+    QString m_status = QStringLiteral("Starting background sync…");
+    bool m_busy = false;
+    bool m_spawned = false;
+};

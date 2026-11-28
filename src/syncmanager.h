@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mailaccount.h"
+#include "synccontroller.h"
 #include "syncclient.h"
 
 #include <QObject>
@@ -13,7 +14,7 @@
 class CredentialVault;
 class MailStore;
 
-class SyncManager final : public QObject
+class SyncManager final : public QObject, public SyncController
 {
     Q_OBJECT
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
@@ -34,7 +35,7 @@ public:
     int reconciliationIntervalMs() const;
     Q_INVOKABLE void syncNow();
     void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
-    void cancelAccountSync(const QString &accountId);
+    void cancelAccountSync(const QString &accountId) override;
     void pruneAccountTokens();
 
 signals:

@@ -10,7 +10,7 @@ set(CMAKE_AUTOUIC ON)
 
 include(CTest)
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui NetworkAuth Quick QuickControls2 Sql)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Network NetworkAuth Quick QuickControls2 Sql)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SECRET REQUIRED IMPORTED_TARGET libsecret-1)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.85)
@@ -39,10 +39,38 @@ qt_add_executable(vela
     src/mailstore.h
     src/mailmodel.cpp
     src/mailmodel.h
+    src/daemonlink.cpp
+    src/daemonlink.h
+    src/synccontroller.h
+)
+
+# Headless background process: no Gui/Quick/QML.
+qt_add_executable(veladaemon
+    src/daemonmain.cpp
+    src/daemonserver.cpp
+    src/daemonserver.h
+    src/app_paths.cpp
+    src/app_paths.h
+    src/credentialvault.cpp
+    src/credentialvault.h
+    src/mailstore.cpp
+    src/mailstore.h
     src/syncclient.cpp
     src/syncclient.h
     src/syncmanager.cpp
     src/syncmanager.h
+    src/synccontroller.h
+)
+target_link_libraries(veladaemon PRIVATE
+    Qt6::Core
+    Qt6::Network
+    Qt6::Sql
+    PkgConfig::SECRET
+    PkgConfig::CURL
+)
+target_compile_definitions(veladaemon PRIVATE VELA_VERSION="${PROJECT_VERSION}")
+target_compile_options(veladaemon PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>
 )
 
 qt_add_qml_module(vela
@@ -59,8 +87,8 @@ target_link_libraries(vela PRIVATE
     Qt6::Quick
     Qt6::QuickControls2
     Qt6::Sql
+    Qt6::Network
     PkgConfig::SECRET
-    PkgConfig::CURL
 )
 target_compile_definitions(vela PRIVATE VELA_VERSION="${PROJECT_VERSION}")
 
@@ -105,7 +133,7 @@ endif()
 
 configure_file(assets/vela.desktop.in "${CMAKE_CURRENT_BINARY_DIR}/vela.desktop" @ONLY)
 
-install(TARGETS vela RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(TARGETS vela veladaemon RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/vela.desktop"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
 install(FILES assets/vela.svg

@@ -224,7 +224,7 @@ QString AccountManager::initializationError() const
     return m_initializationError;
 }
 
-void AccountManager::setSyncManager(SyncManager *syncManager)
+void AccountManager::setSyncManager(SyncController *syncManager)
 {
     m_syncManager = syncManager;
 }

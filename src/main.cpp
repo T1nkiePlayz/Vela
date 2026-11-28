@@ -3,7 +3,7 @@
 #include "app_paths.h"
 #include "credentialvault.h"
 #include "mailstore.h"
-#include "syncmanager.h"
+#include "daemonlink.h"
 
 #include <QGuiApplication>
 #include <QFile>
@@ -46,18 +46,18 @@ int main(int argc, char *argv[])
         std::fprintf(stderr, "%s\n", qPrintable(mailbox.initializationError()));
         return 1;
     }
-    SyncManager syncManager(&store, &credentialVault);
+    DaemonLink syncManager;
     accountManager.setSyncManager(&syncManager);
-    QObject::connect(&syncManager, &SyncManager::messagesUpdated,
+    QObject::connect(&syncManager, &DaemonLink::messagesUpdated,
                      &mailbox, &MailModel::reload);
     QObject::connect(&mailbox, &MailModel::fullBodyRequested,
-                     &syncManager, &SyncManager::fetchFullBody);
-    QObject::connect(&syncManager, &SyncManager::fullBodyFetched,
+                     &syncManager, &DaemonLink::fetchFullBody);
+    QObject::connect(&syncManager, &DaemonLink::fullBodyFetched,
                      &mailbox, &MailModel::completeFullBodyFetch);
     QObject::connect(&accountManager, &AccountManager::accountsChanged,
                      &mailbox, &MailModel::reload);
     QObject::connect(&accountManager, &AccountManager::accountsChanged,
-                     &syncManager, &SyncManager::pruneAccountTokens);
+                     &syncManager, &DaemonLink::pruneAccountTokens);
     QObject::connect(&mailbox, &MailModel::storageError, &app, [](const QString &message) {
         std::fprintf(stderr, "Vela storage error: %s\n", qPrintable(message));
     });

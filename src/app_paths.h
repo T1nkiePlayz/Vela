@@ -8,6 +8,7 @@ public:
     static QString configDirectory();
     static QString dataDirectory();
     static QString cacheDirectory();
+    static QString daemonSocketPath();
     static bool ensure(QString *error = nullptr);
 
 private:

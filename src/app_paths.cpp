@@ -18,6 +18,15 @@ QString AppPaths::cacheDirectory()
     return applicationDirectory(QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation));
 }
 
+QString AppPaths::daemonSocketPath()
+{
+    QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (runtime.isEmpty()) {
+        runtime = QDir::tempPath();
+    }
+    return QDir(runtime).filePath(QStringLiteral("vela-daemon.sock"));
+}
+
 bool AppPaths::ensure(QString *error)
 {
     const QList<QString> directories{configDirectory(), dataDirectory(), cacheDirectory()};

@@ -11,7 +11,7 @@
 class CredentialVault;
 class GmailOAuthSession;
 class MailStore;
-class SyncManager;
+class SyncController;
 
 class AccountManager final : public QObject
 {
@@ -29,7 +29,7 @@ public:
     QString lastError() const;
     bool gmailAuthorizationInProgress() const;
     QString initializationError() const;
-    void setSyncManager(SyncManager *syncManager);
+    void setSyncManager(SyncController *syncManager);
 
     Q_INVOKABLE QString addAccount(const QString &provider,
                                    const QString &email,
@@ -58,7 +58,7 @@ private:
 
     MailStore *m_store = nullptr;
     CredentialVault *m_credentialVault = nullptr;
-    SyncManager *m_syncManager = nullptr;
+    SyncController *m_syncManager = nullptr;
     GmailOAuthSession *m_gmailOAuth = nullptr;
     QList<MailAccount> m_accounts;
     QSet<QString> m_authorizedAccounts;
