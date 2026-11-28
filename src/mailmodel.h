@@ -51,6 +51,7 @@ public:
     Q_INVOKABLE void openMessage(const QString &id);
     Q_INVOKABLE void toggleStar(const QString &id);
     Q_INVOKABLE void sendMessage(const QString &to, const QString &subject, const QString &body);
+    Q_INVOKABLE void reload();
 
 signals:
     void folderChanged();
@@ -74,6 +75,9 @@ private:
         QString avatarColor;
         bool unread = false;
         bool starred = false;
+        QString accountId;
+        QString remoteId;
+        QString receivedAt;
     };
 
     bool matches(const Message &message) const;

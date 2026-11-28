@@ -59,6 +59,11 @@ QString CredentialVault::legacyGmailRefreshTokenKind()
     return QStringLiteral("gmail-refresh-token");
 }
 
+QString CredentialVault::purelyMailPasswordKind()
+{
+    return QStringLiteral("purelymail-mailbox-password");
+}
+
 bool SecretServiceCredentialVault::store(const QString &accountId,
                                          const QString &kind,
                                          const QString &secret,

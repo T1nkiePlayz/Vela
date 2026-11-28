@@ -3,6 +3,7 @@
 #include "credentialvault.h"
 #include "gmailoauthsession.h"
 #include "mailstore.h"
+#include "syncmanager.h"
 
 #include <QDesktopServices>
 #include <QMetaObject>
@@ -223,6 +224,11 @@ QString AccountManager::initializationError() const
     return m_initializationError;
 }
 
+void AccountManager::setSyncManager(SyncManager *syncManager)
+{
+    m_syncManager = syncManager;
+}
+
 QString AccountManager::addAccount(const QString &provider,
                                    const QString &email,
                                    const QString &displayName,
@@ -288,41 +294,70 @@ bool AccountManager::removeAccount(const QString &accountId)
         setError(QStringLiteral("Cancel the active Gmail authorization before removing this account."));
         return false;
     }
+    if (m_syncManager) {
+        m_syncManager->cancelAccountSync(accountId);
+    }
     const MailAccount account = m_accounts.at(index);
     QString error;
     if (!m_store || !m_store->removeAccount(account.id, &error)) {
         setError(error.isEmpty() ? QStringLiteral("Cannot remove the account.") : error);
         return false;
     }
-    if (account.provider == MailProvider::Gmail) {
-        if (!m_credentialVault) {
-            QString restoreError;
-            if (!m_store->saveAccount(account, &restoreError)) {
-                setError(QStringLiteral("Cannot access the secure store, and the account could not be restored: %1")
-                             .arg(restoreError));
-                return false;
-            }
-            setError(QStringLiteral("Cannot remove Gmail without access to the secure credential store."));
+    if (!m_credentialVault) {
+        QString restoreError;
+        if (!m_store->saveAccount(account, &restoreError)) {
+            setError(QStringLiteral("Cannot access the secure store, and the account could not be restored: %1")
+                         .arg(restoreError));
             return false;
         }
-        if (!m_credentialVault->removeAllForAccount(account.id, &error)) {
-            const QString cleanupError = error.isEmpty()
-                                             ? QStringLiteral("the secure store rejected credential removal")
-                                             : error;
-            QString restoreError;
-            if (!m_store->saveAccount(account, &restoreError)) {
-                setError(QStringLiteral("Cannot remove the Gmail credential (%1), and the account could not be restored (%2).")
-                             .arg(cleanupError, restoreError));
-                return false;
-            }
-            setError(QStringLiteral("Cannot remove the Gmail credential from the secure store: %1")
-                         .arg(cleanupError));
+        setError(QStringLiteral("Cannot remove this account without access to the secure credential store."));
+        return false;
+    }
+    if (!m_credentialVault->removeAllForAccount(account.id, &error)) {
+        const QString cleanupError = error.isEmpty()
+                                         ? QStringLiteral("the secure store rejected credential removal")
+                                         : error;
+        QString restoreError;
+        if (!m_store->saveAccount(account, &restoreError)) {
+            setError(QStringLiteral("Cannot remove account credentials (%1), and the account could not be restored (%2).")
+                         .arg(cleanupError, restoreError));
             return false;
         }
+        setError(QStringLiteral("Cannot remove the account credentials from the secure store: %1")
+                     .arg(cleanupError));
+        return false;
     }
     m_accounts.removeAt(index);
     m_authorizedAccounts.remove(account.id);
     m_authorizationStatuses.remove(account.id);
+    clearError();
+    emit accountsChanged();
+    return true;
+}
+
+bool AccountManager::savePurelyMailPassword(const QString &accountId, const QString &password)
+{
+    const int index = indexForId(accountId);
+    if (index < 0 || m_accounts.at(index).provider != MailProvider::PurelyMail) {
+        setError(QStringLiteral("Select a configured PurelyMail account first."));
+        return false;
+    }
+    if (password.isEmpty()) {
+        setError(QStringLiteral("Enter the PurelyMail mailbox password or app password."));
+        return false;
+    }
+    if (!m_credentialVault) {
+        setError(QStringLiteral("The desktop keyring is unavailable; the password was not saved."));
+        return false;
+    }
+    QString error;
+    if (!m_credentialVault->store(accountId, CredentialVault::purelyMailPasswordKind(),
+                                  password, &error)) {
+        setError(error.isEmpty()
+                     ? QStringLiteral("Could not save the PurelyMail password to the desktop keyring.")
+                     : QStringLiteral("Could not save the PurelyMail password: %1").arg(error));
+        return false;
+    }
     clearError();
     emit accountsChanged();
     return true;

@@ -3,6 +3,7 @@
 #include "app_paths.h"
 #include "credentialvault.h"
 #include "mailstore.h"
+#include "syncmanager.h"
 
 #include <QGuiApplication>
 #include <QFile>
@@ -45,6 +46,14 @@ int main(int argc, char *argv[])
         std::fprintf(stderr, "%s\n", qPrintable(mailbox.initializationError()));
         return 1;
     }
+    SyncManager syncManager(&store, &credentialVault);
+    accountManager.setSyncManager(&syncManager);
+    QObject::connect(&syncManager, &SyncManager::messagesUpdated,
+                     &mailbox, &MailModel::reload);
+    QObject::connect(&accountManager, &AccountManager::accountsChanged,
+                     &mailbox, &MailModel::reload);
+    QObject::connect(&accountManager, &AccountManager::accountsChanged,
+                     &syncManager, &SyncManager::pruneAccountTokens);
     QObject::connect(&mailbox, &MailModel::storageError, &app, [](const QString &message) {
         std::fprintf(stderr, "Vela storage error: %s\n", qPrintable(message));
     });
@@ -56,6 +65,7 @@ int main(int argc, char *argv[])
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("mailbox"), &mailbox);
     engine.rootContext()->setContextProperty(QStringLiteral("accountManager"), &accountManager);
+    engine.rootContext()->setContextProperty(QStringLiteral("syncManager"), &syncManager);
     QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine,
                      [](const QList<QQmlError> &warnings) {
         for (const QQmlError &warning : warnings) {

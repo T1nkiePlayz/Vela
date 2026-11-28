@@ -1,0 +1,935 @@
+#include "syncclient.h"
+
+#include "credentialvault.h"
+
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QHostAddress>
+#include <QLocale>
+#include <QRegularExpression>
+#include <QSet>
+#include <QTimeZone>
+#include <QUrlQuery>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
+#include <curl/curl.h>
+
+#include <algorithm>
+#include <mutex>
+#include <utility>
+
+namespace {
+
+constexpr qint64 kMaximumJobDurationMs = 45'000;
+constexpr long kMaximumRequestDurationMs = 10'000;
+constexpr qsizetype kMaximumResponseBytes = 2 * 1024 * 1024;
+constexpr int kMaximumMessagesPerSync = 50;
+
+struct ResponseBuffer {
+    QByteArray bytes;
+    bool overflowed = false;
+};
+
+struct RequestBudget {
+    QElapsedTimer timer;
+
+    RequestBudget() { timer.start(); }
+
+    long remaining() const
+    {
+        const qint64 left = kMaximumJobDurationMs - timer.elapsed();
+        return left <= 0 ? 0L : static_cast<long>(std::min<qint64>(left, kMaximumRequestDurationMs));
+    }
+};
+
+struct TransferResult {
+    QByteArray body;
+    QString error;
+    long status = 0;
+    bool succeeded = false;
+};
+
+void initializeCurl()
+{
+    static std::once_flag initialized;
+    std::call_once(initialized, []() {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+    });
+}
+
+size_t receiveResponse(char *data, size_t size, size_t count, void *userData)
+{
+    auto *buffer = static_cast<ResponseBuffer *>(userData);
+    const size_t byteCount = size * count;
+    if (byteCount > static_cast<size_t>(kMaximumResponseBytes - buffer->bytes.size())) {
+        buffer->overflowed = true;
+        return 0;
+    }
+    buffer->bytes.append(data, static_cast<qsizetype>(byteCount));
+    return byteCount;
+}
+
+int abortIfCancelled(void *userData, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+{
+    const auto *cancellation = static_cast<const std::atomic_bool *>(userData);
+    return cancellation && cancellation->load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+bool isLoopbackUrl(const QUrl &url)
+{
+    const QString host = url.host().toLower();
+    if (host == QStringLiteral("localhost")) {
+        return true;
+    }
+    QHostAddress address;
+    return address.setAddress(host) && address.isLoopback();
+}
+
+bool isSafeHttpEndpoint(const QUrl &url)
+{
+    if (!url.isValid() || url.host().isEmpty() || !url.userInfo().isEmpty()
+        || !url.fragment().isEmpty()) {
+        return false;
+    }
+    return url.scheme() == QStringLiteral("https")
+        || (url.scheme() == QStringLiteral("http") && isLoopbackUrl(url));
+}
+
+bool isSafeImapEndpoint(const QUrl &url)
+{
+    if (!url.isValid() || url.host().isEmpty() || !url.userInfo().isEmpty()
+        || !url.fragment().isEmpty()) {
+        return false;
+    }
+    return url.scheme() == QStringLiteral("imaps")
+        || (url.scheme() == QStringLiteral("imap") && isLoopbackUrl(url));
+}
+
+TransferResult performHttp(CURL *curl,
+                           const QUrl &url,
+                           const QByteArray &method,
+                           const QByteArray &body,
+                           const QByteArray &bearerToken,
+                           RequestBudget *budget,
+                           const SyncCancellationToken &cancellation)
+{
+    TransferResult result;
+    if (cancellation && cancellation->load(std::memory_order_relaxed)) {
+        result.error = QStringLiteral("Sync cancelled because the account is being removed.");
+        return result;
+    }
+    if (!isSafeHttpEndpoint(url)) {
+        result.error = QStringLiteral("The provider endpoint must use HTTPS; HTTP is allowed only on loopback.");
+        return result;
+    }
+    const long timeout = budget->remaining();
+    if (timeout <= 0) {
+        result.error = QStringLiteral("The provider sync exceeded its time limit.");
+        return result;
+    }
+
+    curl_easy_reset(curl);
+    ResponseBuffer response;
+    curl_slist *headers = nullptr;
+    headers = curl_slist_append(headers, "Accept: application/json");
+    QByteArray authorizationHeader;
+    if (!bearerToken.isEmpty()) {
+        authorizationHeader = QByteArrayLiteral("Authorization: Bearer ") + bearerToken;
+        headers = curl_slist_append(headers, authorizationHeader.constData());
+    }
+    if (method == QByteArrayLiteral("POST")) {
+        headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
+    }
+
+    const QByteArray encodedUrl = url.toString(QUrl::FullyEncoded).toUtf8();
+    curl_easy_setopt(curl, CURLOPT_URL, encodedUrl.constData());
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveResponse);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, timeout);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, abortIfCancelled);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancellation.get());
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, cancellation ? 0L : 1L);
+    if (method == QByteArrayLiteral("POST")) {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.constData());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    } else {
+        curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    }
+
+    const CURLcode code = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &result.status);
+    curl_slist_free_all(headers);
+    result.body = std::move(response.bytes);
+    if (response.overflowed) {
+        result.error = QStringLiteral("The provider response exceeded Vela's size limit.");
+    } else if (code == CURLE_ABORTED_BY_CALLBACK && cancellation
+               && cancellation->load(std::memory_order_relaxed)) {
+        result.error = QStringLiteral("Sync cancelled because the account is being removed.");
+    } else if (code != CURLE_OK) {
+        result.error = QStringLiteral("The provider request failed: %1")
+                           .arg(QString::fromUtf8(curl_easy_strerror(code)));
+    } else {
+        result.succeeded = result.status >= 200 && result.status < 300;
+        if (!result.succeeded) {
+            result.error = QStringLiteral("The provider returned HTTP %1.").arg(result.status);
+        }
+    }
+    return result;
+}
+
+TransferResult performImap(CURL *curl,
+                           const QUrl &url,
+                           const QString &email,
+                           const QString &password,
+                           const QByteArray &command,
+                           RequestBudget *budget,
+                           const SyncCancellationToken &cancellation)
+{
+    TransferResult result;
+    if (cancellation && cancellation->load(std::memory_order_relaxed)) {
+        result.error = QStringLiteral("Sync cancelled because the account is being removed.");
+        return result;
+    }
+    if (!isSafeImapEndpoint(url)) {
+        result.error = QStringLiteral("PurelyMail IMAP must use TLS; plaintext IMAP is allowed only on loopback.");
+        return result;
+    }
+    const long timeout = budget->remaining();
+    if (timeout <= 0) {
+        result.error = QStringLiteral("The provider sync exceeded its time limit.");
+        return result;
+    }
+
+    ResponseBuffer response;
+    const QByteArray encodedUrl = url.toString(QUrl::FullyEncoded).toUtf8();
+    const QByteArray username = email.toUtf8();
+    const QByteArray secret = password.toUtf8();
+    curl_easy_setopt(curl, CURLOPT_URL, encodedUrl.constData());
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "imap,imaps");
+    curl_easy_setopt(curl, CURLOPT_USERNAME, username.constData());
+    curl_easy_setopt(curl, CURLOPT_PASSWORD, secret.constData());
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, command.constData());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveResponse);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, timeout);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, abortIfCancelled);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancellation.get());
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, cancellation ? 0L : 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+
+    const CURLcode code = curl_easy_perform(curl);
+    result.body = std::move(response.bytes);
+    if (response.overflowed) {
+        result.error = QStringLiteral("The IMAP response exceeded Vela's size limit.");
+    } else if (code == CURLE_ABORTED_BY_CALLBACK && cancellation
+               && cancellation->load(std::memory_order_relaxed)) {
+        result.error = QStringLiteral("Sync cancelled because the account is being removed.");
+    } else if (code != CURLE_OK) {
+        result.error = QStringLiteral("The PurelyMail IMAP request failed: %1")
+                           .arg(QString::fromUtf8(curl_easy_strerror(code)));
+    } else if (QRegularExpression(QStringLiteral("(?m)^A[0-9]+ (?:NO|BAD)\\b"))
+                   .match(QString::fromUtf8(result.body)).hasMatch()) {
+        result.error = QStringLiteral("PurelyMail rejected an IMAP command.");
+    } else {
+        result.succeeded = true;
+    }
+    return result;
+}
+
+QUrl appendApiPath(const QUrl &base, const QString &path)
+{
+    QUrl url = base;
+    QString basePath = url.path();
+    while (basePath.endsWith(u'/')) {
+        basePath.chop(1);
+    }
+    url.setPath(basePath + path);
+    return url;
+}
+
+QUrl apiUrl(const QUrl &base, const QString &path, const QUrlQuery &query = {})
+{
+    QUrl url = appendApiPath(base, path);
+    url.setQuery(query);
+    return url;
+}
+
+QString headerValue(const QJsonObject &payload, const QString &name)
+{
+    const QJsonArray headers = payload.value(QStringLiteral("headers")).toArray();
+    for (const QJsonValue &value : headers) {
+        const QJsonObject header = value.toObject();
+        if (header.value(QStringLiteral("name")).toString().compare(name, Qt::CaseInsensitive) == 0) {
+            return header.value(QStringLiteral("value")).toString().trimmed();
+        }
+    }
+    return {};
+}
+
+QString senderName(const QString &fromHeader, QString *address)
+{
+    static const QRegularExpression addressExpression(
+        QStringLiteral("^\\s*(.*?)\\s*<([^<>]+)>\\s*$"));
+    const QRegularExpressionMatch match = addressExpression.match(fromHeader);
+    if (match.hasMatch()) {
+        QString name = match.captured(1).trimmed();
+        if (name.startsWith(u'"') && name.endsWith(u'"') && name.size() > 1) {
+            name = name.mid(1, name.size() - 2);
+        }
+        *address = match.captured(2).trimmed();
+        return name.isEmpty() ? *address : name;
+    }
+    *address = fromHeader.trimmed();
+    return *address;
+}
+
+QString initialsFor(const QString &name)
+{
+    const QStringList words = name.simplified().split(u' ', Qt::SkipEmptyParts);
+    if (words.isEmpty()) {
+        return QStringLiteral("?");
+    }
+    if (words.size() == 1) {
+        return words.first().left(2).toUpper();
+    }
+    return words.first().left(1).toUpper() + words.last().left(1).toUpper();
+}
+
+QString timeLabel(const QDateTime &dateTime)
+{
+    if (!dateTime.isValid()) {
+        return QStringLiteral("Unknown");
+    }
+    return QLocale().toString(dateTime.toLocalTime(), QLocale::ShortFormat);
+}
+
+QVariantMap gmailMessage(const MailAccount &account, const QString &remoteId,
+                         const QJsonObject &object)
+{
+    const QJsonObject payload = object.value(QStringLiteral("payload")).toObject();
+    QString address;
+    const QString from = senderName(headerValue(payload, QStringLiteral("From")), &address);
+    const QString snippet = object.value(QStringLiteral("snippet")).toString().simplified();
+    const QJsonArray labels = object.value(QStringLiteral("labelIds")).toArray();
+    QStringList labelIds;
+    for (const QJsonValue &label : labels) {
+        labelIds.append(label.toString());
+    }
+    bool timestampValid = false;
+    const qint64 timestamp = object.value(QStringLiteral("internalDate")).toString().toLongLong(&timestampValid);
+    const QDateTime received = timestampValid
+        ? QDateTime::fromMSecsSinceEpoch(timestamp, QTimeZone::UTC)
+        : QDateTime::fromString(headerValue(payload, QStringLiteral("Date")), Qt::RFC2822Date);
+
+    return {
+        {QStringLiteral("messageId"), QStringLiteral("gmail:%1:%2").arg(account.id, remoteId)},
+        {QStringLiteral("accountId"), account.id},
+        {QStringLiteral("remoteId"), remoteId},
+        {QStringLiteral("receivedAt"), received.isValid() ? received.toString(Qt::ISODateWithMs) : QString{}},
+        {QStringLiteral("sender"), from},
+        {QStringLiteral("address"), address},
+        {QStringLiteral("initials"), initialsFor(from)},
+        {QStringLiteral("subject"), headerValue(payload, QStringLiteral("Subject"))},
+        {QStringLiteral("preview"), snippet},
+        {QStringLiteral("body"), snippet},
+        {QStringLiteral("time"), timeLabel(received)},
+        {QStringLiteral("messageFolder"), QStringLiteral("inbox")},
+        {QStringLiteral("avatarColor"), QStringLiteral("#8b79e8")},
+        {QStringLiteral("unread"), labelIds.contains(QStringLiteral("UNREAD"))},
+        {QStringLiteral("starred"), labelIds.contains(QStringLiteral("STARRED"))}
+    };
+}
+
+QList<QByteArray> imapLiterals(const QByteArray &response, QList<QByteArray> *prefixes)
+{
+    QList<QByteArray> literals;
+    qsizetype cursor = 0;
+    while (cursor < response.size()) {
+        const qsizetype marker = response.indexOf(u'{', cursor);
+        if (marker < 0) {
+            break;
+        }
+        qsizetype digitEnd = marker + 1;
+        while (digitEnd < response.size() && response.at(digitEnd) >= '0'
+               && response.at(digitEnd) <= '9') {
+            ++digitEnd;
+        }
+        if (digitEnd == marker + 1 || digitEnd + 2 >= response.size()
+            || response.at(digitEnd) != '}'
+            || response.at(digitEnd + 1) != '\r'
+            || response.at(digitEnd + 2) != '\n') {
+            cursor = marker + 1;
+            continue;
+        }
+        bool lengthValid = false;
+        const qlonglong length = response.mid(marker + 1, digitEnd - marker - 1).toLongLong(&lengthValid);
+        const qsizetype dataStart = digitEnd + 3;
+        if (!lengthValid || length < 0 || length > response.size() - dataStart) {
+            break;
+        }
+        prefixes->append(response.mid(cursor, marker - cursor));
+        literals.append(response.mid(dataStart, static_cast<qsizetype>(length)));
+        cursor = dataStart + static_cast<qsizetype>(length);
+    }
+    return literals;
+}
+
+QHash<QString, QString> parseImapHeaders(const QByteArray &rawHeaders)
+{
+    QHash<QString, QString> headers;
+    QString pendingName;
+    QString pendingValue;
+    const QString text = QString::fromUtf8(rawHeaders);
+    for (QString line : text.split(QStringLiteral("\r\n"))) {
+        if ((line.startsWith(u' ') || line.startsWith(u'\t')) && !pendingName.isEmpty()) {
+            pendingValue += u' ' + line.trimmed();
+            continue;
+        }
+        if (!pendingName.isEmpty()) {
+            headers.insert(pendingName, pendingValue.trimmed());
+        }
+        const qsizetype separator = line.indexOf(u':');
+        pendingName = separator > 0 ? line.left(separator).trimmed().toLower() : QString{};
+        pendingValue = separator > 0 ? line.mid(separator + 1).trimmed() : QString{};
+    }
+    if (!pendingName.isEmpty()) {
+        headers.insert(pendingName, pendingValue.trimmed());
+    }
+    return headers;
+}
+
+QVariantMap imapMessage(const MailAccount &account, const QByteArray &response,
+                        const QByteArray &headerLiteral, const QByteArray &bodyLiteral,
+                        QString *error)
+{
+    QByteArray protocol;
+    QList<QByteArray> prefixes;
+    const QList<QByteArray> literals = imapLiterals(response, &prefixes);
+    qsizetype cursor = 0;
+    qsizetype literalIndex = 0;
+    while (literalIndex < prefixes.size()) {
+        protocol += prefixes.at(literalIndex);
+        protocol += '\n';
+        const qsizetype marker = response.indexOf(u'{', cursor);
+        const qsizetype digitEnd = response.indexOf("}\r\n", marker) + 1;
+        bool lengthValid = false;
+        const qlonglong length = response.mid(marker + 1, digitEnd - marker - 2).toLongLong(&lengthValid);
+        if (!lengthValid || length < 0) {
+            break;
+        }
+        cursor = digitEnd + 2 + static_cast<qsizetype>(length);
+        ++literalIndex;
+    }
+    protocol += response.mid(cursor);
+    Q_UNUSED(literals);
+    static const QRegularExpression uidExpression(QStringLiteral("\\bUID\\s+(\\d+)"),
+                                                   QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch uidMatch = uidExpression.match(QString::fromUtf8(protocol));
+    if (!uidMatch.hasMatch()) {
+        if (error) {
+            *error = QStringLiteral("PurelyMail returned a message without a UID.");
+        }
+        return {};
+    }
+
+    const QHash<QString, QString> headers = parseImapHeaders(headerLiteral);
+    QString address;
+    const QString from = senderName(headers.value(QStringLiteral("from")), &address);
+    const QDateTime received = QDateTime::fromString(headers.value(QStringLiteral("date")),
+                                                      Qt::RFC2822Date);
+    const QString preview = QString::fromUtf8(bodyLiteral).simplified().left(500);
+    static const QRegularExpression flagsExpression(QStringLiteral("\\bFLAGS\\s+\\(([^)]*)\\)"),
+                                                     QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch flagsMatch = flagsExpression.match(QString::fromUtf8(protocol));
+    const QString flags = flagsMatch.captured(1).toUpper();
+    const QString uid = uidMatch.captured(1);
+
+    return {
+        {QStringLiteral("messageId"), QStringLiteral("purelymail:%1:%2").arg(account.id, uid)},
+        {QStringLiteral("accountId"), account.id},
+        {QStringLiteral("remoteId"), uid},
+        {QStringLiteral("receivedAt"), received.isValid() ? received.toString(Qt::ISODateWithMs) : QString{}},
+        {QStringLiteral("sender"), from},
+        {QStringLiteral("address"), address},
+        {QStringLiteral("initials"), initialsFor(from)},
+        {QStringLiteral("subject"), headers.value(QStringLiteral("subject"))},
+        {QStringLiteral("preview"), preview},
+        {QStringLiteral("body"), preview},
+        {QStringLiteral("time"), timeLabel(received)},
+        {QStringLiteral("messageFolder"), QStringLiteral("inbox")},
+        {QStringLiteral("avatarColor"), QStringLiteral("#8bb7a5")},
+        {QStringLiteral("unread"), !flags.contains(QStringLiteral("\\SEEN"))},
+        {QStringLiteral("starred"), flags.contains(QStringLiteral("\\FLAGGED"))}
+    };
+}
+
+bool validAccount(const MailAccount &account, MailProvider provider, const QString &secret,
+                  QString *error)
+{
+    if (account.provider != provider || account.id.trimmed().isEmpty()
+        || account.email.trimmed().isEmpty() || secret.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("The account or its secure credential is missing.");
+        }
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+GmailSyncClient::GmailSyncClient(GmailSyncEndpoints endpoints)
+    : m_endpoints(std::move(endpoints))
+{
+}
+
+MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
+                                    const QString &refreshToken,
+                                    const MailSyncState &state,
+                                    const QString &cachedAccessToken,
+                                    const QDateTime &cachedAccessTokenExpiresAt,
+                                    SyncCancellationToken cancellation) const
+{
+    MailSyncBatch batch;
+    batch.state = state;
+    if (!validAccount(account, MailProvider::Gmail, refreshToken, &batch.error)) {
+        return batch;
+    }
+    if (account.oauthClientId.trimmed().isEmpty()
+        || (!account.oauthCredentialClientId.isEmpty()
+            && account.oauthCredentialClientId != account.oauthClientId)) {
+        batch.error = QStringLiteral("The Gmail OAuth client configuration does not match its saved credential.");
+        return batch;
+    }
+    if (!isSafeHttpEndpoint(m_endpoints.tokenUrl)
+        || !isSafeHttpEndpoint(m_endpoints.apiBaseUrl)) {
+        batch.error = QStringLiteral("Gmail endpoints must use HTTPS except for loopback test endpoints.");
+        return batch;
+    }
+
+    initializeCurl();
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        batch.error = QStringLiteral("Cannot initialize the Gmail network client.");
+        return batch;
+    }
+    RequestBudget budget;
+
+    bool unauthorizedRetryUsed = false;
+    auto refreshAccessToken = [&]() -> bool {
+        QUrlQuery tokenForm;
+        tokenForm.addQueryItem(QStringLiteral("client_id"), account.oauthClientId);
+        tokenForm.addQueryItem(QStringLiteral("refresh_token"), refreshToken);
+        tokenForm.addQueryItem(QStringLiteral("grant_type"), QStringLiteral("refresh_token"));
+        const TransferResult tokenResponse = performHttp(
+            curl, m_endpoints.tokenUrl, QByteArrayLiteral("POST"),
+            tokenForm.query(QUrl::FullyEncoded).toUtf8(), {}, &budget, cancellation);
+        if (!tokenResponse.succeeded) {
+            batch.error = QStringLiteral("Gmail token refresh failed: %1").arg(tokenResponse.error);
+            return false;
+        }
+        const QJsonDocument tokenJson = QJsonDocument::fromJson(tokenResponse.body);
+        const QJsonObject tokenObject = tokenJson.object();
+        const QString token = tokenObject.value(QStringLiteral("access_token")).toString();
+        if (token.isEmpty()) {
+            batch.error = QStringLiteral("Google returned no access token.");
+            return false;
+        }
+        const int expiresIn = tokenObject.value(QStringLiteral("expires_in")).toInt();
+        batch.accessToken = token;
+        batch.accessTokenExpiresAt = expiresIn > 0
+            ? QDateTime::currentDateTimeUtc().addSecs(expiresIn)
+            : QDateTime{};
+        return true;
+    };
+
+    QString accessToken = cachedAccessToken;
+    if (accessToken.isEmpty()
+        || !cachedAccessTokenExpiresAt.isValid()
+        || cachedAccessTokenExpiresAt <= QDateTime::currentDateTimeUtc().addSecs(60)) {
+        if (!refreshAccessToken()) {
+            curl_easy_cleanup(curl);
+            return batch;
+        }
+        accessToken = batch.accessToken;
+    } else {
+        batch.accessToken = accessToken;
+        batch.accessTokenExpiresAt = cachedAccessTokenExpiresAt;
+    }
+
+    auto getJson = [&](const QUrl &url, long *status = nullptr) -> QJsonObject {
+        TransferResult response = performHttp(curl, url, QByteArrayLiteral("GET"), {},
+                                              accessToken.toUtf8(), &budget, cancellation);
+        if (response.status == 401 && !unauthorizedRetryUsed) {
+            if (!refreshAccessToken()) {
+                batch.accessToken.clear();
+                batch.accessTokenExpiresAt = {};
+                return {};
+            }
+            unauthorizedRetryUsed = true;
+            accessToken = batch.accessToken;
+            response = performHttp(curl, url, QByteArrayLiteral("GET"), {},
+                                   accessToken.toUtf8(), &budget, cancellation);
+        }
+        if (status) {
+            *status = response.status;
+        }
+        if (!response.succeeded) {
+            batch.error = response.error;
+            return {};
+        }
+        const QJsonDocument document = QJsonDocument::fromJson(response.body);
+        if (!document.isObject()) {
+            batch.error = QStringLiteral("Google returned an invalid Gmail response.");
+            return {};
+        }
+        return document.object();
+    };
+    auto captureHistoryId = [&]() -> QString {
+        const QJsonObject profile = getJson(apiUrl(m_endpoints.apiBaseUrl,
+                                                   QStringLiteral("/users/me/profile")));
+        if (!batch.error.isEmpty()) {
+            return {};
+        }
+        const QString historyId = profile.value(QStringLiteral("historyId")).toString();
+        if (historyId.isEmpty()) {
+            batch.error = QStringLiteral("Google did not return a Gmail history cursor.");
+        }
+        return historyId;
+    };
+
+    const QJsonDocument savedCursor = QJsonDocument::fromJson(state.cursor.toUtf8());
+    const QJsonObject cursorObject = savedCursor.object();
+    const QString cursorHistoryId = cursorObject.contains(QStringLiteral("historyId"))
+        ? cursorObject.value(QStringLiteral("historyId")).toString()
+        : state.cursor;
+    const QString cursorPageToken = cursorObject.value(QStringLiteral("pageToken")).toString();
+    QStringList pendingIds;
+    for (const QJsonValue &value : cursorObject.value(QStringLiteral("pendingIds")).toArray()) {
+        const QString id = value.toString();
+        if (!id.isEmpty()) {
+            pendingIds.append(id);
+        }
+    }
+
+    QString nextCursorHistoryId = cursorObject.value(QStringLiteral("pendingHistoryId")).toString();
+    if (cursorHistoryId.isEmpty() && pendingIds.isEmpty()) {
+        nextCursorHistoryId = captureHistoryId();
+        if (!batch.error.isEmpty()) {
+            curl_easy_cleanup(curl);
+            return batch;
+        }
+    }
+
+    QStringList remoteIds;
+    QSet<QString> seenIds;
+    auto addRemoteId = [&remoteIds, &seenIds](const QString &id) {
+        if (!id.isEmpty() && !seenIds.contains(id)) {
+            seenIds.insert(id);
+            remoteIds.append(id);
+        }
+    };
+    QString nextPageToken;
+    if (!pendingIds.isEmpty()) {
+        for (const QString &id : std::as_const(pendingIds)) {
+            addRemoteId(id);
+        }
+        nextPageToken = cursorPageToken;
+    } else if (cursorHistoryId.isEmpty()) {
+        QUrlQuery query;
+        query.addQueryItem(QStringLiteral("q"), QStringLiteral("in:inbox"));
+        query.addQueryItem(QStringLiteral("maxResults"), QString::number(kMaximumMessagesPerSync));
+        const QJsonObject list = getJson(apiUrl(m_endpoints.apiBaseUrl,
+                                                 QStringLiteral("/users/me/messages"), query));
+        if (!batch.error.isEmpty()) {
+            curl_easy_cleanup(curl);
+            return batch;
+        }
+        const QJsonArray messages = list.value(QStringLiteral("messages")).toArray();
+        for (const QJsonValue &message : messages) {
+            const QString id = message.toObject().value(QStringLiteral("id")).toString();
+            addRemoteId(id);
+        }
+    } else {
+        QUrlQuery query;
+        query.addQueryItem(QStringLiteral("startHistoryId"), cursorHistoryId);
+        query.addQueryItem(QStringLiteral("maxResults"), QStringLiteral("50"));
+        query.addQueryItem(QStringLiteral("historyTypes"), QStringLiteral("messageAdded"));
+        query.addQueryItem(QStringLiteral("historyTypes"), QStringLiteral("labelAdded"));
+        if (!cursorPageToken.isEmpty()) {
+            query.addQueryItem(QStringLiteral("pageToken"), cursorPageToken);
+        }
+        long historyStatus = 0;
+        const QJsonObject history = getJson(apiUrl(m_endpoints.apiBaseUrl,
+                                                   QStringLiteral("/users/me/history"), query),
+                                            &historyStatus);
+        if (historyStatus == 404) {
+            batch.error.clear();
+            nextCursorHistoryId = captureHistoryId();
+            if (!batch.error.isEmpty()) {
+                curl_easy_cleanup(curl);
+                return batch;
+            }
+            QUrlQuery listQuery;
+            listQuery.addQueryItem(QStringLiteral("q"), QStringLiteral("in:inbox"));
+            listQuery.addQueryItem(QStringLiteral("maxResults"),
+                                   QString::number(kMaximumMessagesPerSync));
+            const QJsonObject list = getJson(apiUrl(m_endpoints.apiBaseUrl,
+                                                     QStringLiteral("/users/me/messages"), listQuery));
+            if (!batch.error.isEmpty()) {
+                curl_easy_cleanup(curl);
+                return batch;
+            }
+            for (const QJsonValue &message : list.value(QStringLiteral("messages")).toArray()) {
+                const QString id = message.toObject().value(QStringLiteral("id")).toString();
+                addRemoteId(id);
+            }
+        } else if (!batch.error.isEmpty()) {
+            curl_easy_cleanup(curl);
+            return batch;
+        } else {
+            const QJsonArray records = history.value(QStringLiteral("history")).toArray();
+            for (const QJsonValue &recordValue : records) {
+                const QJsonObject record = recordValue.toObject();
+                const QJsonArray added = record.value(QStringLiteral("messagesAdded")).toArray();
+                const QJsonArray labeled = record.value(QStringLiteral("labelsAdded")).toArray();
+                for (const QJsonValue &item : added) {
+                    const QString id = item.toObject().value(QStringLiteral("message"))
+                                           .toObject().value(QStringLiteral("id")).toString();
+                    addRemoteId(id);
+                }
+                for (const QJsonValue &item : labeled) {
+                    const QJsonObject message = item.toObject().value(QStringLiteral("message")).toObject();
+                    const QJsonArray labels = item.toObject().value(QStringLiteral("labelIds")).toArray();
+                    const QString id = message.value(QStringLiteral("id")).toString();
+                    if (!labels.isEmpty()) {
+                        addRemoteId(id);
+                    }
+                }
+            }
+            nextPageToken = history.value(QStringLiteral("nextPageToken")).toString();
+            if (nextPageToken.isEmpty()) {
+                nextCursorHistoryId = history.value(QStringLiteral("historyId")).toString();
+                if (nextCursorHistoryId.isEmpty()) {
+                    batch.error = QStringLiteral("Google did not return a Gmail history cursor.");
+                    curl_easy_cleanup(curl);
+                    return batch;
+                }
+            }
+        }
+    }
+
+    const QStringList remainingIds = remoteIds.mid(kMaximumMessagesPerSync);
+    const QStringList idsToFetch = remoteIds.mid(0, kMaximumMessagesPerSync);
+    for (const QString &remoteId : idsToFetch) {
+        const QByteArray encodedId = QUrl::toPercentEncoding(remoteId);
+        QUrlQuery query;
+        query.addQueryItem(QStringLiteral("format"), QStringLiteral("metadata"));
+        query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("From"));
+        query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("Subject"));
+        query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("Date"));
+        long messageStatus = 0;
+        const QJsonObject message = getJson(
+            apiUrl(m_endpoints.apiBaseUrl,
+                   QStringLiteral("/users/me/messages/%1").arg(QString::fromLatin1(encodedId)),
+                   query),
+            &messageStatus);
+        if (messageStatus == 404) {
+            batch.error.clear();
+            continue;
+        }
+        if (!batch.error.isEmpty()) {
+            curl_easy_cleanup(curl);
+            return batch;
+        }
+        const QJsonArray labels = message.value(QStringLiteral("labelIds")).toArray();
+        QStringList labelIds;
+        for (const QJsonValue &label : labels) {
+            labelIds.append(label.toString());
+        }
+        if (labelIds.contains(QStringLiteral("INBOX"))) {
+            batch.messages.append(gmailMessage(account, remoteId, message));
+        }
+    }
+
+    if (!remainingIds.isEmpty()) {
+        QJsonObject nextCursor{
+            {QStringLiteral("historyId"), cursorHistoryId},
+            {QStringLiteral("pageToken"), nextPageToken},
+            {QStringLiteral("pendingIds"), QJsonArray::fromStringList(remainingIds)}
+        };
+        if (!nextCursorHistoryId.isEmpty()) {
+            nextCursor.insert(QStringLiteral("pendingHistoryId"), nextCursorHistoryId);
+        }
+        batch.state.cursor = QString::fromUtf8(QJsonDocument(nextCursor).toJson(QJsonDocument::Compact));
+    } else if (!nextPageToken.isEmpty() && !cursorHistoryId.isEmpty()) {
+        QJsonObject nextCursor{
+            {QStringLiteral("historyId"), cursorHistoryId},
+            {QStringLiteral("pageToken"), nextPageToken}
+        };
+        batch.state.cursor = QString::fromUtf8(QJsonDocument(nextCursor).toJson(QJsonDocument::Compact));
+    } else if (!nextCursorHistoryId.isEmpty()) {
+        batch.state.cursor = nextCursorHistoryId;
+    } else {
+        batch.state.cursor = cursorHistoryId;
+    }
+    curl_easy_cleanup(curl);
+    batch.succeeded = true;
+    return batch;
+}
+
+PurelyMailImapClient::PurelyMailImapClient(PurelyMailSyncEndpoints endpoints)
+    : m_endpoints(std::move(endpoints))
+{
+}
+
+MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
+                                         const QString &password,
+                                         const MailSyncState &state,
+                                         SyncCancellationToken cancellation) const
+{
+    MailSyncBatch batch;
+    batch.state = state;
+    if (!validAccount(account, MailProvider::PurelyMail, password, &batch.error)) {
+        return batch;
+    }
+    if (!isSafeImapEndpoint(m_endpoints.imapUrl)) {
+        batch.error = QStringLiteral("PurelyMail IMAP must use TLS; plaintext IMAP is allowed only on loopback.");
+        return batch;
+    }
+
+    initializeCurl();
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        batch.error = QStringLiteral("Cannot initialize the PurelyMail network client.");
+        return batch;
+    }
+    RequestBudget budget;
+    auto command = [&](const QByteArray &text) -> TransferResult {
+        return performImap(curl, m_endpoints.imapUrl, account.email, password, text,
+                           &budget, cancellation);
+    };
+
+    const TransferResult selected = command(QByteArrayLiteral("EXAMINE INBOX"));
+    if (!selected.succeeded) {
+        batch.error = selected.error;
+        curl_easy_cleanup(curl);
+        return batch;
+    }
+    static const QRegularExpression validityExpression(
+        QStringLiteral("\\bUIDVALIDITY\\s+(\\d+)"), QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression nextExpression(
+        QStringLiteral("\\bUIDNEXT\\s+(\\d+)"), QRegularExpression::CaseInsensitiveOption);
+    const QString selectedText = QString::fromUtf8(selected.body);
+    const QRegularExpressionMatch validityMatch = validityExpression.match(selectedText);
+    const QRegularExpressionMatch nextMatch = nextExpression.match(selectedText);
+    if (!validityMatch.hasMatch() || !nextMatch.hasMatch()) {
+        batch.error = QStringLiteral("PurelyMail did not return mailbox UID metadata.");
+        curl_easy_cleanup(curl);
+        return batch;
+    }
+    const QString uidValidity = validityMatch.captured(1);
+    bool nextValid = false;
+    const quint64 uidNext = nextMatch.captured(1).toULongLong(&nextValid);
+    if (!nextValid || uidNext == 0) {
+        batch.error = QStringLiteral("PurelyMail returned invalid mailbox UID metadata.");
+        curl_easy_cleanup(curl);
+        return batch;
+    }
+
+    bool cursorValid = false;
+    quint64 lastUid = state.cursor.toULongLong(&cursorValid);
+    if (!cursorValid || state.uidValidity != uidValidity) {
+        lastUid = uidNext > static_cast<quint64>(kMaximumMessagesPerSync + 1)
+            ? uidNext - static_cast<quint64>(kMaximumMessagesPerSync + 1)
+            : 0;
+    }
+    const quint64 startUid = lastUid + 1;
+    const quint64 endUid = std::min(uidNext - 1,
+                                    startUid + static_cast<quint64>(kMaximumMessagesPerSync - 1));
+    if (startUid > endUid) {
+        batch.state = {QString::number(lastUid), uidValidity};
+        batch.succeeded = true;
+        curl_easy_cleanup(curl);
+        return batch;
+    }
+
+    const TransferResult search = command(
+        QByteArrayLiteral("UID SEARCH UID ") + QByteArray::number(startUid)
+        + ':' + QByteArray::number(endUid));
+    if (!search.succeeded) {
+        batch.error = search.error;
+        curl_easy_cleanup(curl);
+        return batch;
+    }
+    static const QRegularExpression searchExpression(QStringLiteral("(?m)^\\* SEARCH(?: ([0-9 ]+))?"));
+    const QRegularExpressionMatch searchMatch = searchExpression.match(QString::fromUtf8(search.body));
+    QStringList uids;
+    if (searchMatch.hasMatch()) {
+        uids = searchMatch.captured(1).split(u' ', Qt::SkipEmptyParts);
+    }
+
+    for (const QString &uid : std::as_const(uids)) {
+        if (batch.messages.size() >= kMaximumMessagesPerSync) {
+            break;
+        }
+        const TransferResult headerResponse = command(
+            QByteArrayLiteral("UID FETCH ") + uid.toUtf8()
+            + QByteArrayLiteral(" (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"));
+        if (!headerResponse.succeeded) {
+            batch.error = headerResponse.error;
+            curl_easy_cleanup(curl);
+            return batch;
+        }
+        QList<QByteArray> prefixes;
+        const QList<QByteArray> headerLiterals = imapLiterals(headerResponse.body, &prefixes);
+        QByteArray header;
+        for (qsizetype i = 0; i < prefixes.size(); ++i) {
+            const QByteArray prefix = prefixes.at(i).toUpper();
+            if (prefix.contains("BODY[HEADER.FIELDS")) {
+                header = headerLiterals.value(i);
+            }
+        }
+        const TransferResult bodyResponse = command(
+            QByteArrayLiteral("UID FETCH ") + uid.toUtf8()
+            + QByteArrayLiteral(" (BODY.PEEK[TEXT]<0.512>)"));
+        if (!bodyResponse.succeeded) {
+            batch.error = bodyResponse.error;
+            curl_easy_cleanup(curl);
+            return batch;
+        }
+        QList<QByteArray> bodyPrefixes;
+        const QList<QByteArray> bodyLiterals = imapLiterals(bodyResponse.body, &bodyPrefixes);
+        QByteArray body;
+        for (qsizetype i = 0; i < bodyPrefixes.size(); ++i) {
+            if (bodyPrefixes.at(i).toUpper().contains("BODY[TEXT")) {
+                body = bodyLiterals.value(i);
+            }
+        }
+        QString parseError;
+        QVariantMap message = imapMessage(account, headerResponse.body, header, body, &parseError);
+        if (!parseError.isEmpty()) {
+            batch.error = parseError;
+            curl_easy_cleanup(curl);
+            return batch;
+        }
+        batch.messages.append(message);
+    }
+
+    batch.state.cursor = QString::number(endUid);
+    batch.state.uidValidity = uidValidity;
+    batch.succeeded = true;
+    curl_easy_cleanup(curl);
+    return batch;
+}

@@ -48,16 +48,16 @@ ApplicationWindow {
         case "all": return "All mail"
         default: return "Inbox"
         }
+    }
 
-        function gmailAuthorizationLabel(status) {
-            switch (status) {
-            case "authorized": return "Gmail authorization is stored in the desktop keyring; sync is not connected."
-            case "authorizing": return "Waiting for Google account verification…"
-            case "checking": return "Checking authorization in the desktop keyring…"
-            case "not-authorized": return "Not authorized; live sync is not connected."
-            case "unavailable": return "The desktop keyring could not be checked; authorization status is unknown."
-            default: return "Authorization status has not been checked."
-            }
+    function gmailAuthorizationLabel(status) {
+        switch (status) {
+        case "authorized": return "Gmail authorization is stored in the desktop keyring; sync is ready."
+        case "authorizing": return "Waiting for Google account verification…"
+        case "checking": return "Checking authorization in the desktop keyring…"
+        case "not-authorized": return "Not authorized; authorize Gmail to enable sync."
+        case "unavailable": return "The desktop keyring could not be checked; authorization status is unknown."
+        default: return "Authorization status has not been checked."
         }
     }
 
@@ -321,7 +321,7 @@ ApplicationWindow {
                             }
                         }
                         Text {
-                            text: "Sample messages only. Live sync is not connected yet."
+                            text: "Mail sync runs every minute while Vela is open. Preview messages are removed after adding an account."
                             color: muted
                             font.pixelSize: 10
                             wrapMode: Text.WordWrap
@@ -387,9 +387,18 @@ ApplicationWindow {
                         Item { Layout.fillWidth: true }
 
                         Text {
-                            text: "Sample mailbox"
+                            text: syncManager.status
                             color: muted
                             font.pixelSize: 11
+                            elide: Text.ElideRight
+                            Layout.maximumWidth: 250
+                        }
+
+                        Button {
+                            text: syncManager.busy ? "Syncing…" : "Sync now"
+                            enabled: !syncManager.busy && accountManager.accounts.length > 0
+                            Accessible.name: "Synchronize mail now"
+                            onClicked: syncManager.syncNow()
                         }
 
                         ToolButton {
@@ -759,6 +768,14 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                             }
 
+                            Text {
+                                visible: Boolean(selected.accountId)
+                                text: "Preview only · full message retrieval is not connected yet."
+                                color: muted
+                                font.pixelSize: 10
+                                Layout.topMargin: 12
+                            }
+
                             Item { Layout.fillHeight: true }
 
                             RowLayout {
@@ -920,13 +937,13 @@ ApplicationWindow {
                 Layout.leftMargin: 20
                 Layout.rightMargin: 20
                 Text {
-                    text: "From  personal@example.test"
+                    text: "Sending is not connected; this saves a local copy only."
                     color: muted
                     font.pixelSize: 10
                     Layout.fillWidth: true
                 }
                 Button {
-                    text: "Send  ↗"
+                    text: "Save local copy"
                     enabled: composeTo.text.trim().length > 0
                              && composeSubject.text.trim().length > 0
                              && composeBody.text.trim().length > 0
@@ -980,7 +997,7 @@ ApplicationWindow {
                             }
                             Text {
                                 Layout.fillWidth: true
-                                text: "Gmail authorization stores its refresh token in your desktop keyring. PurelyMail accounts and sender identities are saved locally; IMAP/SMTP sync is not connected yet."
+                                text: "Gmail refresh tokens and PurelyMail mailbox passwords are stored in the desktop keyring. Vela fetches recent Inbox mail over HTTPS/TLS."
                                 color: muted
                                 font.pixelSize: 11
                                 wrapMode: Text.WordWrap
@@ -1039,7 +1056,7 @@ ApplicationWindow {
                                             text: accountCard.modelData.provider === "gmail"
                                                   ? window.gmailAuthorizationLabel(
                                                         accountCard.modelData.authorizationStatus)
-                                                  : "Local setup only; IMAP/SMTP sync is not connected."
+                                                  : "PurelyMail Inbox sync uses IMAP over TLS."
                                             color: muted
                                             font.pixelSize: 10
                                             wrapMode: Text.WordWrap
@@ -1118,6 +1135,37 @@ ApplicationWindow {
                                                         palette.buttonText: muted
                                                         onClicked: accountManager.removeSenderIdentity(
                                                                        accountCard.modelData.id, modelData)
+                                                    }
+                                                }
+                                            }
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                TextField {
+                                                    id: purelyMailPassword
+                                                    Layout.fillWidth: true
+                                                    placeholderText: "Mailbox or app password"
+                                                    echoMode: TextInput.Password
+                                                    background: Rectangle {
+                                                        radius: 8
+                                                        color: surface
+                                                        border.color: line
+                                                        border.width: 1
+                                                    }
+                                                    color: ink
+                                                    font.pixelSize: 11
+                                                    selectByMouse: true
+                                                }
+                                                Button {
+                                                    text: "Save securely"
+                                                    enabled: purelyMailPassword.text.length > 0
+                                                    onClicked: {
+                                                        if (accountManager.savePurelyMailPassword(
+                                                                    accountCard.modelData.id,
+                                                                    purelyMailPassword.text)) {
+                                                            purelyMailPassword.clear()
+                                                            syncManager.syncNow()
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1258,14 +1306,14 @@ ApplicationWindow {
                             spacing: 12
                             Text {
                                 Layout.fillWidth: true
-                                text: "This removes the account settings from Vela and any Vela-stored credentials (including a Gmail refresh token, if present). It does not delete any mail from the provider."
+                                text: "This removes the account settings and any Vela-stored credentials (including a Gmail refresh token or PurelyMail mailbox password). It does not delete mail from the provider."
                                 color: ink
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                             }
                             Text {
                                 Layout.fillWidth: true
-                                text: "No synced account mail is currently cached. When sync is added, removing an account will preserve its local cached messages; use cache management separately to purge them."
+                                text: "Previously synchronized messages remain in Vela's local cache after account removal. Cache management and purge controls are not available yet."
                                 color: muted
                                 font.pixelSize: 11
                                 wrapMode: Text.WordWrap

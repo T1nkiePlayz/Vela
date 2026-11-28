@@ -5,9 +5,16 @@
 #include "gmailoauthsession.h"
 #include "mailmodel.h"
 #include "mailstore.h"
+#include "syncclient.h"
+#include "syncmanager.h"
 
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QStandardPaths>
 #include <QSignalSpy>
 #include <QHostAddress>
@@ -22,6 +29,8 @@
 #include <QtTest>
 
 #include <atomic>
+#include <algorithm>
+#include <thread>
 #include <utility>
 
 class FakeCredentialVault final : public CredentialVault
@@ -144,6 +153,285 @@ private:
     bool m_emailVerified = true;
     QString m_authorizationHeader;
 };
+
+class MockGmailServer final : public QObject
+{
+public:
+    struct Request {
+        QByteArray firstLine;
+        QByteArray method;
+        QByteArray path;
+        QByteArray body;
+        QByteArray authorization;
+    };
+
+    MockGmailServer()
+    {
+        connect(&m_server, &QTcpServer::newConnection, this, [this]() {
+            while (QTcpSocket *socket = m_server.nextPendingConnection()) {
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
+                    QByteArray buffer = socket->property("requestBuffer").toByteArray();
+                    buffer += socket->readAll();
+                    const qsizetype headerEnd = buffer.indexOf("\r\n\r\n");
+                    if (headerEnd < 0) {
+                        socket->setProperty("requestBuffer", buffer);
+                        return;
+                    }
+                    const QByteArray header = buffer.left(headerEnd);
+                    const QList<QByteArray> lines = header.split('\n');
+                    const QList<QByteArray> requestLine = lines.value(0).trimmed().split(' ');
+                    qsizetype contentLength = 0;
+                    QByteArray authorization;
+                    for (const QByteArray &line : lines) {
+                        const QByteArray normalized = line.trimmed();
+                        if (normalized.toLower().startsWith("content-length:")) {
+                            contentLength = normalized.mid(normalized.indexOf(':') + 1).trimmed().toLongLong();
+                        } else if (normalized.toLower().startsWith("authorization:")) {
+                            authorization = normalized.mid(normalized.indexOf(':') + 1).trimmed();
+                        }
+                    }
+                    if (buffer.size() < headerEnd + 4 + contentLength) {
+                        socket->setProperty("requestBuffer", buffer);
+                        return;
+                    }
+
+                    Request request;
+                    request.firstLine = lines.value(0).trimmed();
+                    request.method = requestLine.value(0);
+                    request.path = requestLine.value(1);
+                    request.body = buffer.mid(headerEnd + 4, contentLength);
+                    request.authorization = authorization;
+                    socket->setProperty("requestBuffer", QByteArray{});
+                    m_requests.append(request);
+
+                    int status = 200;
+                    QByteArray responseBody;
+                    if (m_rejectFirstApiRequest && !m_rejectedApiRequest
+                        && request.path.startsWith("/gmail/v1/")) {
+                        status = 401;
+                        m_rejectedApiRequest = true;
+                        responseBody = R"({"error":"unauthorized"})";
+                    } else {
+                        if (m_blockInitialList
+                            && request.path.startsWith("/gmail/v1/users/me/messages?")) {
+                            m_initialListBlocked = true;
+                            return;
+                        }
+                        responseBody = responseFor(request);
+                    }
+                    const QByteArray response = QByteArrayLiteral("HTTP/1.1 ")
+                        + QByteArray::number(status)
+                        + (status == 200 ? QByteArrayLiteral(" OK\r\n")
+                                         : QByteArrayLiteral(" Unauthorized\r\n"))
+                        + QByteArrayLiteral("Content-Type: application/json\r\n")
+                        + QByteArrayLiteral("Connection: close\r\nContent-Length: ")
+                        + QByteArray::number(responseBody.size())
+                        + QByteArrayLiteral("\r\n\r\n") + responseBody;
+                    socket->write(response);
+                    socket->disconnectFromHost();
+                });
+            }
+        });
+        m_server.listen(QHostAddress::LocalHost, 0);
+    }
+
+    bool isListening() const { return m_server.isListening(); }
+    void rejectFirstApiRequest() { m_rejectFirstApiRequest = true; }
+    void simulateMessageDuringInitialEnumeration()
+    {
+        m_injectMessageDuringInitialEnumeration = true;
+    }
+    void returnLargeFinalHistoryPage() { m_largeFinalHistoryPage = true; }
+    void blockInitialList() { m_blockInitialList = true; }
+    bool initialListBlocked() const { return m_initialListBlocked; }
+    QList<Request> requests() const { return m_requests; }
+    QUrl url(const QString &path) const
+    {
+        return QUrl(QStringLiteral("http://127.0.0.1:%1%2")
+                        .arg(m_server.serverPort()).arg(path));
+    }
+
+private:
+    QByteArray responseFor(const Request &request)
+    {
+        if (request.path.startsWith("/token")) {
+            return R"({"access_token":"fixture-access-token","expires_in":3600,"token_type":"Bearer"})";
+        }
+        if (request.path.startsWith("/gmail/v1/users/me/messages/")) {
+            const QString id = QString::fromUtf8(request.path.mid(
+                QByteArrayLiteral("/gmail/v1/users/me/messages/").size())).section('?', 0, 0);
+            return QStringLiteral(
+                "{\"id\":\"%1\",\"snippet\":\"Fixture preview %1\","
+                "\"internalDate\":\"1760000000000\",\"labelIds\":[\"INBOX\",\"UNREAD\"],"
+                "\"payload\":{\"headers\":[{\"name\":\"From\",\"value\":\"Test Sender <sender@example.test>\"},"
+                "{\"name\":\"Subject\",\"value\":\"Fixture subject %1\"},"
+                "{\"name\":\"Date\",\"value\":\"Thu, 09 Oct 2025 08:53:20 +0000\"}]}}")
+                .arg(id).toUtf8();
+        }
+        if (request.path.startsWith("/gmail/v1/users/me/history")) {
+            if (m_largeFinalHistoryPage
+                && request.path.contains("startHistoryId=100")) {
+                QJsonArray records;
+                for (int i = 1; i <= 51; ++i) {
+                    const QString id = QStringLiteral("bulk-%1").arg(i);
+                    const QJsonArray added{
+                        QJsonObject{{QStringLiteral("message"),
+                                     QJsonObject{{QStringLiteral("id"), id}}}}
+                    };
+                    records.append(QJsonObject{
+                        {QStringLiteral("id"), QString::number(100 + i)},
+                        {QStringLiteral("messagesAdded"), added}
+                    });
+                }
+                return QJsonDocument(QJsonObject{
+                    {QStringLiteral("history"), records},
+                    {QStringLiteral("historyId"), QStringLiteral("200")}
+                }).toJson(QJsonDocument::Compact);
+            }
+            if (m_largeFinalHistoryPage
+                && request.path.contains("startHistoryId=200")) {
+                return QByteArrayLiteral(R"({"history":[],"historyId":"201"})");
+            }
+            const QByteArray addedMessage = m_messageArrivedDuringInitialEnumeration
+                ? QByteArrayLiteral(R"([{"id":"101","messagesAdded":[{"message":{"id":"m2"}}]}])")
+                : QByteArrayLiteral("[]");
+            return QByteArrayLiteral("{\"history\":")
+                + addedMessage + QByteArrayLiteral(",\"historyId\":\"101\"}");
+        }
+        if (request.path.startsWith("/gmail/v1/users/me/profile")) {
+            ++m_profileCalls;
+            return m_profileCalls == 1 ? QByteArrayLiteral(R"({"historyId":"100"})")
+                                       : QByteArrayLiteral(R"({"historyId":"101"})");
+        }
+        if (request.path.startsWith("/gmail/v1/users/me/messages")) {
+            const QByteArray response = QByteArrayLiteral(R"({"messages":[{"id":"m1"}]})");
+            if (m_injectMessageDuringInitialEnumeration) {
+                m_messageArrivedDuringInitialEnumeration = true;
+            }
+            return response;
+        }
+        return R"({"error":"not found"})";
+    }
+
+    QTcpServer m_server;
+    QList<Request> m_requests;
+    int m_profileCalls = 0;
+    bool m_injectMessageDuringInitialEnumeration = false;
+    bool m_messageArrivedDuringInitialEnumeration = false;
+    bool m_largeFinalHistoryPage = false;
+    bool m_blockInitialList = false;
+    bool m_initialListBlocked = false;
+    bool m_rejectFirstApiRequest = false;
+    bool m_rejectedApiRequest = false;
+};
+
+class MockImapServer final : public QObject
+{
+public:
+    MockImapServer()
+    {
+        connect(&m_server, &QTcpServer::newConnection, this, [this]() {
+            while (QTcpSocket *socket = m_server.nextPendingConnection()) {
+                socket->write("* OK mock IMAP ready\r\n");
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
+                    QByteArray buffer = socket->property("imapBuffer").toByteArray();
+                    buffer += socket->readAll();
+                    while (true) {
+                        const qsizetype lineEnd = buffer.indexOf("\r\n");
+                        if (lineEnd < 0) {
+                            break;
+                        }
+                        const QByteArray line = buffer.left(lineEnd);
+                        buffer.remove(0, lineEnd + 2);
+                        handleCommand(socket, line);
+                    }
+                    socket->setProperty("imapBuffer", buffer);
+                });
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            }
+        });
+        m_server.listen(QHostAddress::LocalHost, 0);
+    }
+
+    bool isListening() const { return m_server.isListening(); }
+    void setUidNext(quint64 uidNext) { m_uidNext = uidNext; }
+    QUrl url() const
+    {
+        return QUrl(QStringLiteral("imap://127.0.0.1:%1/INBOX").arg(m_server.serverPort()));
+    }
+    QList<QByteArray> commands() const { return m_commands; }
+
+private:
+    void handleCommand(QTcpSocket *socket, const QByteArray &line)
+    {
+        const QList<QByteArray> pieces = line.split(' ');
+        const QByteArray tag = pieces.value(0);
+        const QByteArray command = pieces.value(1).toUpper();
+        const QByteArray arguments = line.mid(tag.size() + command.size() + 2);
+        m_commands.append(line);
+        if (command == "CAPABILITY") {
+            socket->write("* CAPABILITY IMAP4rev1\r\n" + tag + " OK capability\r\n");
+        } else if (command == "LOGIN") {
+            socket->write(tag + " OK logged in\r\n");
+        } else if (command == "SELECT" || command == "EXAMINE") {
+            const QByteArray uidNext = QByteArray::number(m_uidNext);
+            socket->write("* 3 EXISTS\r\n* OK [UIDVALIDITY 321] valid\r\n* OK [UIDNEXT "
+                          + uidNext + "] next\r\n" + tag + " OK selected\r\n");
+        } else if (command == "UID" && arguments.toUpper().startsWith("SEARCH")) {
+            const QByteArray range = arguments.split(' ').last();
+            const QList<QByteArray> bounds = range.split(':');
+            const quint64 start = bounds.value(0).toULongLong();
+            const quint64 end = bounds.value(1).toULongLong();
+            QStringList resultUids;
+            for (const quint64 uid : {100, 101, 104, 106}) {
+                if (uid >= start && uid <= end) {
+                    resultUids.append(QString::number(uid));
+                }
+            }
+            const QByteArray results = resultUids.join(u' ').toUtf8();
+            socket->write("* SEARCH " + results + "\r\n" + tag + " OK search completed\r\n");
+        } else if (command == "UID" && arguments.toUpper().startsWith("FETCH")) {
+            const QByteArray uid = arguments.split(' ').value(1);
+            const QByteArray header = "From: Fixture Sender <sender@example.test>\r\n"
+                "Subject: IMAP fixture " + uid + "\r\n"
+                "Date: Thu, 09 Oct 2025 08:53:20 +0000\r\n\r\n";
+            const QByteArray body = "Fixture body preview " + uid;
+            if (arguments.toUpper().contains("HEADER.FIELDS")) {
+                socket->write("* 1 FETCH (UID " + uid + " FLAGS (\\Seen) "
+                              "BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {"
+                              + QByteArray::number(header.size()) + "}\r\n" + header
+                              + ")\r\n" + tag + " OK fetch completed\r\n");
+            } else {
+                socket->write("* 1 FETCH (UID " + uid + " BODY[TEXT]<0> {"
+                              + QByteArray::number(body.size()) + "}\r\n" + body
+                              + ")\r\n" + tag + " OK fetch completed\r\n");
+            }
+        } else if (command == "LOGOUT") {
+            socket->write("* BYE\r\n" + tag + " OK logout\r\n");
+        } else {
+            socket->write(tag + " OK completed\r\n");
+        }
+        socket->flush();
+    }
+
+    QTcpServer m_server;
+    QList<QByteArray> m_commands;
+    quint64 m_uidNext = 106;
+};
+
+bool waitForWorker(std::atomic_bool &finished, std::thread &worker, int timeoutMs = 10'000)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (!finished.load() && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 25);
+        QThread::msleep(5);
+    }
+    const bool completed = finished.load();
+    worker.join();
+    return completed;
+}
 
 class DesktopUrlCapture final : public QObject
 {
@@ -324,6 +612,557 @@ private slots:
         }
     }
 
+    void configuredAccountsDoNotSeedSampleMessages()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error),
+                 qPrintable(error));
+        MailModel model(&store);
+        QVERIFY2(model.initializationError().isEmpty(), qPrintable(model.initializationError()));
+        QCOMPARE(model.rowCount(), 6);
+
+        MailAccount account;
+        account.id = QStringLiteral("configured-gmail");
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        model.reload();
+        QVERIFY2(model.initializationError().isEmpty(), qPrintable(model.initializationError()));
+        QCOMPARE(model.rowCount(), 0);
+    }
+
+    void syncStateAndMessagesPersistAtomically()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString databasePath = directory.filePath(QStringLiteral("mail.sqlite3"));
+        MailAccount account;
+        account.id = QStringLiteral("sync-account");
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+
+        QVariantMap remoteMessage{
+            {QStringLiteral("messageId"), QStringLiteral("gmail:sync-account:m1")},
+            {QStringLiteral("accountId"), account.id},
+            {QStringLiteral("remoteId"), QStringLiteral("m1")},
+            {QStringLiteral("receivedAt"), QStringLiteral("2025-10-09T08:53:20Z")},
+            {QStringLiteral("sender"), QStringLiteral("Sender")},
+            {QStringLiteral("address"), QStringLiteral("sender@example.test")},
+            {QStringLiteral("initials"), QStringLiteral("S")},
+            {QStringLiteral("subject"), QStringLiteral("First subject")},
+            {QStringLiteral("preview"), QStringLiteral("Preview")},
+            {QStringLiteral("body"), QStringLiteral("Preview")},
+            {QStringLiteral("time"), QStringLiteral("8:53 AM")},
+            {QStringLiteral("messageFolder"), QStringLiteral("inbox")},
+            {QStringLiteral("avatarColor"), QStringLiteral("#8b79e8")},
+            {QStringLiteral("unread"), true},
+            {QStringLiteral("starred"), false}
+        };
+        {
+            MailStore store;
+            QString error;
+            QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+            QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+            MailSyncState emptyState;
+            QVERIFY2(store.loadSyncState(account.id, &emptyState, &error), qPrintable(error));
+            QVERIFY(emptyState.cursor.isEmpty());
+            QVERIFY(emptyState.uidValidity.isEmpty());
+
+            MailSyncState firstState{QStringLiteral("100"), {}};
+            QVERIFY2(store.applySyncBatch(account.id, {remoteMessage}, firstState, &error),
+                     qPrintable(error));
+            QList<QVariantMap> messages;
+            QVERIFY2(store.loadMessages(&messages, &error), qPrintable(error));
+            QCOMPARE(messages.size(), 1);
+            QCOMPARE(messages.first().value(QStringLiteral("remoteId")).toString(),
+                     QStringLiteral("m1"));
+
+            QVariantMap localState = messages.first();
+            localState.insert(QStringLiteral("unread"), false);
+            localState.insert(QStringLiteral("starred"), true);
+            QVERIFY2(store.saveMessage(localState, 0, &error), qPrintable(error));
+
+            remoteMessage.insert(QStringLiteral("subject"), QStringLiteral("Updated subject"));
+            remoteMessage.insert(QStringLiteral("unread"), true);
+            remoteMessage.insert(QStringLiteral("starred"), false);
+            MailSyncState secondState{QStringLiteral("101"), {}};
+            QVERIFY2(store.applySyncBatch(account.id, {remoteMessage}, secondState, &error),
+                     qPrintable(error));
+            MailSyncState savedState;
+            QVERIFY2(store.loadSyncState(account.id, &savedState, &error), qPrintable(error));
+            QCOMPARE(savedState.cursor, QStringLiteral("101"));
+
+            QVariantMap invalidMessage = remoteMessage;
+            invalidMessage.insert(QStringLiteral("accountId"), QStringLiteral("wrong-account"));
+            QVERIFY(!store.applySyncBatch(account.id, {invalidMessage},
+                                           MailSyncState{QStringLiteral("102"), {}}, &error));
+            QVERIFY2(store.loadSyncState(account.id, &savedState, &error), qPrintable(error));
+            QCOMPARE(savedState.cursor, QStringLiteral("101"));
+            QVERIFY2(store.loadMessages(&messages, &error), qPrintable(error));
+            QCOMPARE(messages.first().value(QStringLiteral("subject")).toString(),
+                     QStringLiteral("Updated subject"));
+            QVERIFY(!messages.first().value(QStringLiteral("unread")).toBool());
+            QVERIFY(messages.first().value(QStringLiteral("starred")).toBool());
+        }
+        {
+            MailStore store;
+            QString error;
+            QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+            MailSyncState savedState;
+            QVERIFY2(store.loadSyncState(account.id, &savedState, &error), qPrintable(error));
+            QCOMPARE(savedState.cursor, QStringLiteral("101"));
+            QList<QVariantMap> messages;
+            QVERIFY2(store.loadMessages(&messages, &error), qPrintable(error));
+            QCOMPARE(messages.size(), 1);
+            QVERIFY(messages.first().value(QStringLiteral("starred")).toBool());
+            QVERIFY2(store.removeAccount(account.id, &error), qPrintable(error));
+            QVERIFY2(store.loadSyncState(account.id, &savedState, &error), qPrintable(error));
+            QVERIFY(savedState.cursor.isEmpty());
+            QVERIFY2(store.loadMessages(&messages, &error), qPrintable(error));
+            QCOMPARE(messages.size(), 1);
+        }
+    }
+
+    void gmailSyncRefreshesAndUsesIncrementalHistory()
+    {
+        MockGmailServer server;
+        QVERIFY(server.isListening());
+        server.simulateMessageDuringInitialEnumeration();
+        GmailSyncEndpoints endpoints;
+        endpoints.tokenUrl = server.url(QStringLiteral("/token"));
+        endpoints.apiBaseUrl = server.url(QStringLiteral("/gmail/v1"));
+        GmailSyncClient client(endpoints);
+        MailAccount account;
+        account.id = QStringLiteral("gmail-sync-test");
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+        account.oauthClientId = QStringLiteral("desktop-client.apps.googleusercontent.com");
+
+        MailSyncBatch initialBatch;
+        std::atomic_bool initialFinished = false;
+        std::thread initialWorker([&]() {
+            initialBatch = client.sync(account, QStringLiteral("fixture-refresh-token"), {});
+            initialFinished.store(true);
+        });
+        QVERIFY(waitForWorker(initialFinished, initialWorker));
+        QVERIFY2(initialBatch.succeeded,
+                 qPrintable(QStringLiteral("%1; mock requests: %2")
+                                .arg(initialBatch.error)
+                                .arg(server.requests().size())));
+        QCOMPARE(initialBatch.messages.size(), 1);
+        QCOMPARE(initialBatch.messages.first().value(QStringLiteral("remoteId")).toString(),
+                 QStringLiteral("m1"));
+        QCOMPARE(initialBatch.messages.first().value(QStringLiteral("address")).toString(),
+                 QStringLiteral("sender@example.test"));
+        QCOMPARE(initialBatch.state.cursor, QStringLiteral("100"));
+
+        MailSyncBatch incrementalBatch;
+        std::atomic_bool incrementalFinished = false;
+        std::thread incrementalWorker([&]() {
+            incrementalBatch = client.sync(account, QStringLiteral("fixture-refresh-token"),
+                                           initialBatch.state, initialBatch.accessToken,
+                                           initialBatch.accessTokenExpiresAt);
+            incrementalFinished.store(true);
+        });
+        QVERIFY(waitForWorker(incrementalFinished, incrementalWorker));
+        QVERIFY2(incrementalBatch.succeeded, qPrintable(incrementalBatch.error));
+        QCOMPARE(incrementalBatch.messages.size(), 1);
+        QCOMPARE(incrementalBatch.messages.first().value(QStringLiteral("remoteId")).toString(),
+                 QStringLiteral("m2"));
+        QCOMPARE(incrementalBatch.state.cursor, QStringLiteral("101"));
+
+        const QList<MockGmailServer::Request> requests = server.requests();
+        QVERIFY(requests.size() >= 6);
+        QVERIFY(requests.first().path.startsWith("/token"));
+        QVERIFY(requests.first().body.contains("refresh_token=fixture-refresh-token"));
+        QVERIFY(requests.first().body.contains("client_id=desktop-client.apps.googleusercontent.com"));
+        QVERIFY(!requests.first().body.contains("client_secret"));
+        bool sawHistory = false;
+        bool sawAuthorizedApiCall = false;
+        for (const MockGmailServer::Request &request : requests) {
+            if (request.path.startsWith("/gmail/v1/users/me/history")) {
+                sawHistory = true;
+            }
+            if (request.path.startsWith("/gmail/v1/")) {
+                sawAuthorizedApiCall = sawAuthorizedApiCall
+                    || request.authorization == "Bearer fixture-access-token";
+            }
+        }
+        QVERIFY(sawHistory);
+        QVERIFY(sawAuthorizedApiCall);
+        const auto profileRequest = std::find_if(requests.cbegin(), requests.cend(), [](const auto &request) {
+            return request.path.startsWith("/gmail/v1/users/me/profile");
+        });
+        const auto initialListRequest = std::find_if(requests.cbegin(), requests.cend(), [](const auto &request) {
+            return request.path.startsWith("/gmail/v1/users/me/messages?");
+        });
+        QVERIFY(profileRequest != requests.cend());
+        QVERIFY(initialListRequest != requests.cend());
+        QVERIFY(profileRequest < initialListRequest);
+        QCOMPARE(std::count_if(requests.cbegin(), requests.cend(), [](const auto &request) {
+            return request.path.startsWith("/token");
+        }), 1);
+
+        MockGmailServer refreshServer;
+        refreshServer.rejectFirstApiRequest();
+        GmailSyncEndpoints refreshEndpoints;
+        refreshEndpoints.tokenUrl = refreshServer.url(QStringLiteral("/token"));
+        refreshEndpoints.apiBaseUrl = refreshServer.url(QStringLiteral("/gmail/v1"));
+        MailSyncBatch refreshedBatch;
+        std::atomic_bool refreshFinished = false;
+        std::thread refreshWorker([&]() {
+            refreshedBatch = GmailSyncClient(refreshEndpoints).sync(
+                account, QStringLiteral("fixture-refresh-token"), {});
+            refreshFinished.store(true);
+        });
+        QVERIFY(waitForWorker(refreshFinished, refreshWorker));
+        QVERIFY2(refreshedBatch.succeeded, qPrintable(refreshedBatch.error));
+        const QList<MockGmailServer::Request> refreshRequests = refreshServer.requests();
+        QCOMPARE(std::count_if(refreshRequests.cbegin(), refreshRequests.cend(), [](const auto &request) {
+            return request.path.startsWith("/token");
+        }), 2);
+
+        GmailSyncEndpoints insecureEndpoints = endpoints;
+        insecureEndpoints.tokenUrl = QUrl(QStringLiteral("http://accounts.example.test/token"));
+        const MailSyncBatch insecureBatch =
+            GmailSyncClient(insecureEndpoints).sync(account, QStringLiteral("fixture-token"), {});
+        QVERIFY(!insecureBatch.succeeded);
+        QVERIFY(insecureBatch.error.contains(QStringLiteral("HTTPS")));
+    }
+
+    void gmailInitialSyncWatermarkCoversMessageArrivingDuringEnumeration()
+    {
+        MockGmailServer server;
+        QVERIFY(server.isListening());
+        server.simulateMessageDuringInitialEnumeration();
+        GmailSyncEndpoints endpoints;
+        endpoints.tokenUrl = server.url(QStringLiteral("/token"));
+        endpoints.apiBaseUrl = server.url(QStringLiteral("/gmail/v1"));
+        GmailSyncClient client(endpoints);
+        MailAccount account;
+        account.id = QStringLiteral("gmail-watermark-test");
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+        account.oauthClientId = QStringLiteral("desktop-client.apps.googleusercontent.com");
+
+        MailSyncBatch initialBatch;
+        std::atomic_bool initialFinished = false;
+        std::thread initialWorker([&]() {
+            initialBatch = client.sync(account, QStringLiteral("fixture-refresh-token"), {});
+            initialFinished.store(true);
+        });
+        QVERIFY(waitForWorker(initialFinished, initialWorker));
+        QVERIFY2(initialBatch.succeeded, qPrintable(initialBatch.error));
+        QCOMPARE(initialBatch.state.cursor, QStringLiteral("100"));
+        QCOMPARE(initialBatch.messages.size(), 1);
+        QCOMPARE(initialBatch.messages.first().value(QStringLiteral("remoteId")).toString(),
+                 QStringLiteral("m1"));
+
+        const QList<MockGmailServer::Request> initialRequests = server.requests();
+        const auto profileRequest = std::find_if(
+            initialRequests.cbegin(), initialRequests.cend(), [](const auto &request) {
+                return request.path.startsWith("/gmail/v1/users/me/profile");
+            });
+        const auto listRequest = std::find_if(
+            initialRequests.cbegin(), initialRequests.cend(), [](const auto &request) {
+                return request.path.startsWith("/gmail/v1/users/me/messages?");
+            });
+        QVERIFY(profileRequest != initialRequests.cend());
+        QVERIFY(listRequest != initialRequests.cend());
+        QVERIFY(profileRequest < listRequest);
+        QCOMPARE(profileRequest->method, QByteArrayLiteral("GET"));
+        QCOMPARE(listRequest->method, QByteArrayLiteral("GET"));
+
+        MailSyncBatch nextBatch;
+        std::atomic_bool nextFinished = false;
+        std::thread nextWorker([&]() {
+            nextBatch = client.sync(account, QStringLiteral("fixture-refresh-token"),
+                                    initialBatch.state, initialBatch.accessToken,
+                                    initialBatch.accessTokenExpiresAt);
+            nextFinished.store(true);
+        });
+        QVERIFY(waitForWorker(nextFinished, nextWorker));
+        QVERIFY2(nextBatch.succeeded, qPrintable(nextBatch.error));
+        QCOMPARE(nextBatch.messages.size(), 1);
+        QCOMPARE(nextBatch.messages.first().value(QStringLiteral("remoteId")).toString(),
+                 QStringLiteral("m2"));
+        QCOMPARE(nextBatch.state.cursor, QStringLiteral("101"));
+    }
+
+    void gmailFinalHistoryWatermarkWaitsForPendingMessageIds()
+    {
+        MockGmailServer server;
+        QVERIFY(server.isListening());
+        server.returnLargeFinalHistoryPage();
+        GmailSyncEndpoints endpoints;
+        endpoints.tokenUrl = server.url(QStringLiteral("/token"));
+        endpoints.apiBaseUrl = server.url(QStringLiteral("/gmail/v1"));
+        GmailSyncClient client(endpoints);
+        MailAccount account;
+        account.id = QStringLiteral("gmail-pending-cursor-test");
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+        account.oauthClientId = QStringLiteral("desktop-client.apps.googleusercontent.com");
+
+        MailSyncBatch initialBatch;
+        std::atomic_bool initialFinished = false;
+        std::thread initialWorker([&]() {
+            initialBatch = client.sync(account, QStringLiteral("fixture-refresh-token"), {});
+            initialFinished.store(true);
+        });
+        QVERIFY(waitForWorker(initialFinished, initialWorker));
+        QVERIFY2(initialBatch.succeeded, qPrintable(initialBatch.error));
+
+        MailSyncBatch historyBatch;
+        std::atomic_bool historyFinished = false;
+        std::thread historyWorker([&]() {
+            historyBatch = client.sync(account, QStringLiteral("fixture-refresh-token"),
+                                       initialBatch.state, initialBatch.accessToken,
+                                       initialBatch.accessTokenExpiresAt);
+            historyFinished.store(true);
+        });
+        QVERIFY(waitForWorker(historyFinished, historyWorker));
+        QVERIFY2(historyBatch.succeeded, qPrintable(historyBatch.error));
+        QCOMPARE(historyBatch.messages.size(), 50);
+        const QJsonObject pendingCursor =
+            QJsonDocument::fromJson(historyBatch.state.cursor.toUtf8()).object();
+        QCOMPARE(pendingCursor.value(QStringLiteral("historyId")).toString(),
+                 QStringLiteral("100"));
+        QCOMPARE(pendingCursor.value(QStringLiteral("pendingHistoryId")).toString(),
+                 QStringLiteral("200"));
+        QCOMPARE(pendingCursor.value(QStringLiteral("pendingIds")).toArray().size(), 1);
+
+        MailSyncBatch pendingBatch;
+        std::atomic_bool pendingFinished = false;
+        std::thread pendingWorker([&]() {
+            pendingBatch = client.sync(account, QStringLiteral("fixture-refresh-token"),
+                                       historyBatch.state, historyBatch.accessToken,
+                                       historyBatch.accessTokenExpiresAt);
+            pendingFinished.store(true);
+        });
+        QVERIFY(waitForWorker(pendingFinished, pendingWorker));
+        QVERIFY2(pendingBatch.succeeded, qPrintable(pendingBatch.error));
+        QCOMPARE(pendingBatch.messages.size(), 1);
+        QCOMPARE(pendingBatch.state.cursor, QStringLiteral("200"));
+
+        MailSyncBatch nextBatch;
+        std::atomic_bool nextFinished = false;
+        std::thread nextWorker([&]() {
+            nextBatch = client.sync(account, QStringLiteral("fixture-refresh-token"),
+                                    pendingBatch.state, pendingBatch.accessToken,
+                                    pendingBatch.accessTokenExpiresAt);
+            nextFinished.store(true);
+        });
+        QVERIFY(waitForWorker(nextFinished, nextWorker));
+        QVERIFY2(nextBatch.succeeded, qPrintable(nextBatch.error));
+        QVERIFY(nextBatch.messages.isEmpty());
+        QCOMPARE(nextBatch.state.cursor, QStringLiteral("201"));
+
+        QStringList historyPaths;
+        for (const MockGmailServer::Request &request : server.requests()) {
+            if (request.path.startsWith("/gmail/v1/users/me/history")) {
+                historyPaths.append(QString::fromUtf8(request.path));
+            }
+        }
+        QCOMPARE(historyPaths.size(), 2);
+        QVERIFY(historyPaths.at(0).contains(QStringLiteral("startHistoryId=100")));
+        QVERIFY(historyPaths.at(1).contains(QStringLiteral("startHistoryId=200")));
+    }
+
+    void purelyMailSyncUsesTlsEndpointAndIncrementalUids()
+    {
+        MockImapServer server;
+        QVERIFY(server.isListening());
+        PurelyMailSyncEndpoints endpoints;
+        endpoints.imapUrl = server.url();
+        PurelyMailImapClient client(endpoints);
+        MailAccount account;
+        account.id = QStringLiteral("purelymail-sync-test");
+        account.provider = MailProvider::PurelyMail;
+        account.email = QStringLiteral("owner@example.test");
+
+        MailSyncBatch initialBatch;
+        std::atomic_bool initialFinished = false;
+        std::thread initialWorker([&]() {
+            initialBatch = client.sync(account, QStringLiteral("fixture-app-password"), {});
+            initialFinished.store(true);
+        });
+        QVERIFY(waitForWorker(initialFinished, initialWorker));
+        QVERIFY2(initialBatch.succeeded, qPrintable(initialBatch.error));
+        QCOMPARE(initialBatch.messages.size(), 3);
+        QCOMPARE(initialBatch.messages.first().value(QStringLiteral("subject")).toString(),
+                 QStringLiteral("IMAP fixture 100"));
+        QCOMPARE(initialBatch.messages.first().value(QStringLiteral("preview")).toString(),
+                 QStringLiteral("Fixture body preview 100"));
+        QCOMPARE(initialBatch.state.cursor, QStringLiteral("105"));
+        QCOMPARE(initialBatch.state.uidValidity, QStringLiteral("321"));
+
+        server.setUidNext(108);
+        MailSyncBatch nextBatch;
+        std::atomic_bool nextFinished = false;
+        std::thread nextWorker([&]() {
+            nextBatch = client.sync(account, QStringLiteral("fixture-app-password"),
+                                    initialBatch.state);
+            nextFinished.store(true);
+        });
+        QVERIFY(waitForWorker(nextFinished, nextWorker));
+        QVERIFY2(nextBatch.succeeded, qPrintable(nextBatch.error));
+        QCOMPARE(nextBatch.messages.size(), 1);
+        QCOMPARE(nextBatch.messages.first().value(QStringLiteral("remoteId")).toString(),
+                 QStringLiteral("106"));
+        QCOMPARE(nextBatch.state.cursor, QStringLiteral("107"));
+        QVERIFY(server.commands().join(QByteArrayLiteral("\n")).contains("UID SEARCH UID 106:107"));
+
+        PurelyMailSyncEndpoints insecure;
+        insecure.imapUrl = QUrl(QStringLiteral("imap://imap.purelymail.com:143/INBOX"));
+        const MailSyncBatch insecureBatch =
+            PurelyMailImapClient(insecure).sync(account, QStringLiteral("fixture-password"), {});
+        QVERIFY(!insecureBatch.succeeded);
+        QVERIFY(insecureBatch.error.contains(QStringLiteral("TLS")));
+    }
+
+    void syncReconciliationIntervalStaysWithinBound()
+    {
+        SyncManager manager(nullptr, nullptr);
+        QCOMPARE(manager.reconciliationIntervalMs(), 60'000);
+        QVERIFY(manager.reconciliationIntervalMs() <= 120'000);
+    }
+
+    void syncManagerPersistsProviderResultsAndReusesAccessToken()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MockGmailServer server;
+        QVERIFY(server.isListening());
+        server.simulateMessageDuringInitialEnumeration();
+        GmailSyncEndpoints gmailEndpoints;
+        gmailEndpoints.tokenUrl = server.url(QStringLiteral("/token"));
+        gmailEndpoints.apiBaseUrl = server.url(QStringLiteral("/gmail/v1"));
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error),
+                 qPrintable(error));
+        MailAccount account;
+        account.id = QStringLiteral("sync-manager-gmail");
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+        account.oauthClientId = QStringLiteral("desktop-client.apps.googleusercontent.com");
+        account.oauthCredentialClientId = account.oauthClientId;
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        QVERIFY(vault.store(account.id,
+                            CredentialVault::gmailRefreshTokenKind(account.oauthClientId),
+                            QStringLiteral("fixture-refresh-token"), &error));
+
+        MailModel model(&store);
+        QVERIFY2(model.initializationError().isEmpty(), qPrintable(model.initializationError()));
+        SyncManager manager(&store, &vault, gmailEndpoints);
+        connect(&manager, &SyncManager::messagesUpdated, &model, &MailModel::reload);
+
+        manager.syncNow();
+        QTRY_VERIFY_WITH_TIMEOUT(!manager.busy(), 10'000);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.data(model.index(0), MailModel::SubjectRole).toString(),
+                 QStringLiteral("Fixture subject m1"));
+
+        manager.syncNow();
+        QTRY_VERIFY_WITH_TIMEOUT(!manager.busy(), 10'000);
+        QCOMPARE(model.rowCount(), 2);
+        const QList<MockGmailServer::Request> requests = server.requests();
+        QCOMPARE(std::count_if(requests.cbegin(), requests.cend(), [](const auto &request) {
+            return request.path.startsWith("/token");
+        }), 1);
+    }
+
+    void removingAccountCancelsBlockedSyncBeforeMoreRequestsOrResults()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MockGmailServer server;
+        QVERIFY(server.isListening());
+        server.blockInitialList();
+        GmailSyncEndpoints gmailEndpoints;
+        gmailEndpoints.tokenUrl = server.url(QStringLiteral("/token"));
+        gmailEndpoints.apiBaseUrl = server.url(QStringLiteral("/gmail/v1"));
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error),
+                 qPrintable(error));
+        MailAccount account;
+        account.id = QStringLiteral("cancelled-sync-account");
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+        account.oauthClientId = QStringLiteral("desktop-client.apps.googleusercontent.com");
+        account.oauthCredentialClientId = account.oauthClientId;
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        QVERIFY(vault.store(account.id,
+                            CredentialVault::gmailRefreshTokenKind(account.oauthClientId),
+                            QStringLiteral("fixture-refresh-token"), &error));
+
+        AccountManager accountManager(&store, &vault);
+        SyncManager syncManager(&store, &vault, gmailEndpoints);
+        accountManager.setSyncManager(&syncManager);
+        syncManager.syncNow();
+        QTRY_VERIFY_WITH_TIMEOUT(server.initialListBlocked(), 5'000);
+        const QList<MockGmailServer::Request> requestsAtCancellation = server.requests();
+        QVERIFY(requestsAtCancellation.size() >= 3);
+        QCOMPARE(std::count_if(requestsAtCancellation.cbegin(), requestsAtCancellation.cend(),
+                               [](const auto &request) {
+            return request.path.startsWith("/gmail/v1/users/me/messages?");
+        }), 1);
+        QVERIFY(std::none_of(requestsAtCancellation.cbegin(), requestsAtCancellation.cend(),
+                             [](const auto &request) {
+            return request.path.startsWith("/gmail/v1/users/me/messages/");
+        }));
+
+        QVERIFY2(accountManager.removeAccount(account.id), qPrintable(accountManager.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(!syncManager.busy(), 5'000);
+
+        QList<QVariantMap> messages;
+        QVERIFY2(store.loadMessages(&messages, &error), qPrintable(error));
+        QVERIFY(messages.isEmpty());
+        const QList<MockGmailServer::Request> requestsAfterCancellation = server.requests();
+        QStringList pathsAfterCancellation;
+        for (const MockGmailServer::Request &request : requestsAfterCancellation) {
+            pathsAfterCancellation.append(
+                QStringLiteral("line=%1 path=%2")
+                    .arg(QString::fromUtf8(request.firstLine),
+                         request.path.isEmpty() ? QStringLiteral("<empty>")
+                                                : QString::fromUtf8(request.path)));
+        }
+        QVERIFY2(requestsAfterCancellation.size() == requestsAtCancellation.size(),
+                 qPrintable(QStringLiteral("Before: %1; after: %2; paths: %3")
+                                .arg(requestsAtCancellation.size())
+                                .arg(requestsAfterCancellation.size())
+                                .arg(pathsAfterCancellation.join(u'\n'))));
+    }
+
+    void purelyMailPasswordIsStoredAndRemovedThroughVault()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error),
+                 qPrintable(error));
+        AccountManager manager(&store, &vault);
+        const QString accountId = manager.addAccount(
+            QStringLiteral("purelymail"), QStringLiteral("owner@example.test"), QString{});
+        QVERIFY2(!accountId.isEmpty(), qPrintable(manager.lastError()));
+
+        QVERIFY(manager.savePurelyMailPassword(accountId, QStringLiteral("fixture-app-password")));
+        const QString key = accountId + u'/' + CredentialVault::purelyMailPasswordKind();
+        QCOMPARE(vault.credentials.value(key), QStringLiteral("fixture-app-password"));
+
+        QVERIFY(manager.removeAccount(accountId));
+        QVERIFY(!vault.credentials.contains(key));
+    }
+
     void accountSchemaDoesNotStoreCredentials()
     {
         QTemporaryDir directory;
@@ -340,7 +1179,8 @@ private slots:
         QSqlQuery query(inspection);
         const QStringList credentialFreeTables{
             QStringLiteral("accounts"),
-            QStringLiteral("account_identities")
+            QStringLiteral("account_identities"),
+            QStringLiteral("account_sync_state")
         };
         for (const QString &table : credentialFreeTables) {
             QVERIFY(query.exec(QStringLiteral("PRAGMA table_info(%1)").arg(table)));

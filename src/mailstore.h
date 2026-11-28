@@ -7,6 +7,11 @@
 #include <QString>
 #include <QVariantMap>
 
+struct MailSyncState {
+    QString cursor;
+    QString uidValidity;
+};
+
 class MailStore final
 {
 public:
@@ -23,6 +28,12 @@ public:
     bool loadAccounts(QList<MailAccount> *accounts, QString *error = nullptr) const;
     bool saveAccount(const MailAccount &account, QString *error = nullptr);
     bool removeAccount(const QString &accountId, QString *error = nullptr);
+    bool loadSyncState(const QString &accountId, MailSyncState *state, QString *error = nullptr) const;
+    bool applySyncBatch(const QString &accountId,
+                        const QList<QVariantMap> &messages,
+                        const MailSyncState &state,
+                        QString *error = nullptr);
+    bool removePreviewMessages(QString *error = nullptr);
 
 private:
     bool initializeSchema(QString *error);

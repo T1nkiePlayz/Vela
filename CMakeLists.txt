@@ -13,6 +13,7 @@ include(CTest)
 find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui NetworkAuth Quick QuickControls2 Sql)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SECRET REQUIRED IMPORTED_TARGET libsecret-1)
+pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.85)
 if(BUILD_TESTING)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
 endif()
@@ -38,6 +39,10 @@ qt_add_executable(vela
     src/mailstore.h
     src/mailmodel.cpp
     src/mailmodel.h
+    src/syncclient.cpp
+    src/syncclient.h
+    src/syncmanager.cpp
+    src/syncmanager.h
 )
 
 qt_add_qml_module(vela
@@ -55,6 +60,7 @@ target_link_libraries(vela PRIVATE
     Qt6::QuickControls2
     Qt6::Sql
     PkgConfig::SECRET
+    PkgConfig::CURL
 )
 target_compile_definitions(vela PRIVATE VELA_VERSION="${PROJECT_VERSION}")
 
@@ -79,6 +85,10 @@ if(BUILD_TESTING)
         src/mailstore.h
         src/mailmodel.cpp
         src/mailmodel.h
+        src/syncclient.cpp
+        src/syncclient.h
+        src/syncmanager.cpp
+        src/syncmanager.h
     )
     target_include_directories(tst_mailmodel PRIVATE src)
     target_link_libraries(tst_mailmodel PRIVATE
@@ -88,6 +98,7 @@ if(BUILD_TESTING)
         Qt6::Sql
         Qt6::Test
         PkgConfig::SECRET
+        PkgConfig::CURL
     )
     add_test(NAME mailmodel COMMAND tst_mailmodel)
 endif()

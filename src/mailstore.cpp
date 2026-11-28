@@ -19,6 +19,13 @@ void assignError(QString *target, const QString &operation, const QSqlError &err
 
 void bindMessage(QSqlQuery &query, const QVariantMap &message, int sortOrder)
 {
+    auto bindText = [&query, &message](const QString &parameter, const QString &key) {
+        QString value = message.value(key).toString();
+        if (value.isNull()) {
+            value = QStringLiteral("");
+        }
+        query.bindValue(parameter, value);
+    };
     query.bindValue(QStringLiteral(":id"), message.value(QStringLiteral("messageId")));
     query.bindValue(QStringLiteral(":sender"), message.value(QStringLiteral("sender")));
     query.bindValue(QStringLiteral(":address"), message.value(QStringLiteral("address")));
@@ -32,6 +39,9 @@ void bindMessage(QSqlQuery &query, const QVariantMap &message, int sortOrder)
     query.bindValue(QStringLiteral(":unread"), message.value(QStringLiteral("unread")).toBool());
     query.bindValue(QStringLiteral(":starred"), message.value(QStringLiteral("starred")).toBool());
     query.bindValue(QStringLiteral(":sort_order"), sortOrder);
+    bindText(QStringLiteral(":account_id"), QStringLiteral("accountId"));
+    bindText(QStringLiteral(":remote_id"), QStringLiteral("remoteId"));
+    bindText(QStringLiteral(":received_at"), QStringLiteral("receivedAt"));
 }
 
 QString providerName(MailProvider provider)
@@ -113,7 +123,8 @@ bool MailStore::loadMessages(QList<QVariantMap> *messages, QString *error) const
     QSqlQuery query(m_database);
     if (!query.exec(QStringLiteral(
             "SELECT id, sender, address, initials, subject, preview, body, time_label, "
-            "folder, avatar_color, unread, starred FROM messages ORDER BY sort_order, rowid"))) {
+            "folder, avatar_color, unread, starred, account_id, remote_id, received_at "
+            "FROM messages ORDER BY sort_order, rowid"))) {
         assignError(error, QStringLiteral("Cannot read cached messages"), query.lastError());
         return false;
     }
@@ -132,7 +143,10 @@ bool MailStore::loadMessages(QList<QVariantMap> *messages, QString *error) const
             {QStringLiteral("messageFolder"), query.value(8)},
             {QStringLiteral("avatarColor"), query.value(9)},
             {QStringLiteral("unread"), query.value(10).toBool()},
-            {QStringLiteral("starred"), query.value(11).toBool()}
+            {QStringLiteral("starred"), query.value(11).toBool()},
+            {QStringLiteral("accountId"), query.value(12)},
+            {QStringLiteral("remoteId"), query.value(13)},
+            {QStringLiteral("receivedAt"), query.value(14)}
         });
     }
     return true;
@@ -399,6 +413,15 @@ bool MailStore::removeAccount(const QString &accountId, QString *error)
         return false;
     }
 
+    QSqlQuery removeSyncState(m_database);
+    removeSyncState.prepare(QStringLiteral("DELETE FROM account_sync_state WHERE account_id = :account_id"));
+    removeSyncState.bindValue(QStringLiteral(":account_id"), accountId);
+    if (!removeSyncState.exec()) {
+        assignError(error, QStringLiteral("Cannot remove account sync state"), removeSyncState.lastError());
+        m_database.rollback();
+        return false;
+    }
+
     QSqlQuery remove(m_database);
     remove.prepare(QStringLiteral("DELETE FROM accounts WHERE id = :account_id"));
     remove.bindValue(QStringLiteral(":account_id"), accountId);
@@ -420,6 +443,141 @@ bool MailStore::removeAccount(const QString &accountId, QString *error)
     return true;
 }
 
+bool MailStore::loadSyncState(const QString &accountId, MailSyncState *state, QString *error) const
+{
+    if (!m_database.isOpen() || !state || accountId.trimmed().isEmpty()) {
+        return accountError(error, QStringLiteral("A valid account and open mail database are required."));
+    }
+
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "SELECT cursor, uid_validity FROM account_sync_state WHERE account_id = :account_id"));
+    query.bindValue(QStringLiteral(":account_id"), accountId);
+    if (!query.exec()) {
+        assignError(error, QStringLiteral("Cannot read account sync state"), query.lastError());
+        return false;
+    }
+    if (query.next()) {
+        state->cursor = query.value(0).toString();
+        state->uidValidity = query.value(1).toString();
+    } else {
+        *state = {};
+    }
+    return true;
+}
+
+bool MailStore::applySyncBatch(const QString &accountId,
+                               const QList<QVariantMap> &messages,
+                               const MailSyncState &state,
+                               QString *error)
+{
+    if (!m_database.isOpen() || accountId.trimmed().isEmpty()) {
+        return accountError(error, QStringLiteral("A valid account and open mail database are required."));
+    }
+    if (!m_database.transaction()) {
+        assignError(error, QStringLiteral("Cannot start synchronized mail transaction"), m_database.lastError());
+        return false;
+    }
+
+    QSqlQuery accountExists(m_database);
+    accountExists.prepare(QStringLiteral("SELECT 1 FROM accounts WHERE id = :account_id"));
+    accountExists.bindValue(QStringLiteral(":account_id"), accountId);
+    if (!accountExists.exec()) {
+        assignError(error, QStringLiteral("Cannot verify synchronized account"), accountExists.lastError());
+        m_database.rollback();
+        return false;
+    }
+    if (!accountExists.next()) {
+        accountError(error, QStringLiteral("The account was removed before its sync results could be saved."));
+        m_database.rollback();
+        return false;
+    }
+    accountExists.finish();
+
+    QSqlQuery minimumOrder(m_database);
+    if (!minimumOrder.exec(QStringLiteral("SELECT COALESCE(MIN(sort_order), 0) FROM messages"))
+        || !minimumOrder.next()) {
+        assignError(error, QStringLiteral("Cannot determine synchronized message order"),
+                    minimumOrder.lastError());
+        m_database.rollback();
+        return false;
+    }
+    int nextOrder = minimumOrder.value(0).toInt() - 1;
+    minimumOrder.finish();
+    for (qsizetype i = messages.size(); i > 0; --i) {
+        QVariantMap message = messages.at(i - 1);
+        if (message.value(QStringLiteral("accountId")).toString() != accountId
+            || message.value(QStringLiteral("remoteId")).toString().isEmpty()
+            || message.value(QStringLiteral("messageId")).toString().isEmpty()) {
+            accountError(error, QStringLiteral("A synchronized message is missing its account or remote ID."));
+            m_database.rollback();
+            return false;
+        }
+
+        QSqlQuery exists(m_database);
+        exists.prepare(QStringLiteral("SELECT sort_order, unread, starred FROM messages WHERE id = :id"));
+        exists.bindValue(QStringLiteral(":id"), message.value(QStringLiteral("messageId")));
+        if (!exists.exec()) {
+            assignError(error, QStringLiteral("Cannot inspect synchronized message"), exists.lastError());
+            m_database.rollback();
+            return false;
+        }
+        int sortOrder = nextOrder--;
+        if (exists.next()) {
+            sortOrder = exists.value(0).toInt();
+            message.insert(QStringLiteral("unread"), exists.value(1).toBool());
+            message.insert(QStringLiteral("starred"), exists.value(2).toBool());
+        }
+        exists.finish();
+        if (!insertOrUpdateMessage(message, sortOrder, error)) {
+            m_database.rollback();
+            return false;
+        }
+    }
+
+    QSqlQuery saveState(m_database);
+    saveState.prepare(QStringLiteral(
+        "INSERT INTO account_sync_state (account_id, cursor, uid_validity, last_synced_at) "
+        "VALUES (:account_id, :cursor, :uid_validity, :last_synced_at) "
+        "ON CONFLICT(account_id) DO UPDATE SET cursor=excluded.cursor, "
+        "uid_validity=excluded.uid_validity, last_synced_at=excluded.last_synced_at"));
+    saveState.bindValue(QStringLiteral(":account_id"), accountId);
+    saveState.bindValue(QStringLiteral(":cursor"),
+                        state.cursor.isNull() ? QStringLiteral("") : state.cursor);
+    saveState.bindValue(QStringLiteral(":uid_validity"),
+                        state.uidValidity.isNull() ? QStringLiteral("") : state.uidValidity);
+    saveState.bindValue(QStringLiteral(":last_synced_at"),
+                        QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    if (!saveState.exec()) {
+        assignError(error, QStringLiteral("Cannot save account sync state"), saveState.lastError());
+        m_database.rollback();
+        return false;
+    }
+    if (!m_database.commit()) {
+        assignError(error, QStringLiteral("Cannot commit synchronized mail"), m_database.lastError());
+        m_database.rollback();
+        return false;
+    }
+    return true;
+}
+
+bool MailStore::removePreviewMessages(QString *error)
+{
+    if (!m_database.isOpen()) {
+        return accountError(error, QStringLiteral("The local mail database is not open."));
+    }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "DELETE FROM messages WHERE id IN "
+        "('maya-launch', 'daniel-notes', 'weekend-plan', 'studio-receipt', "
+        "'release-checklist', 'flight-update', 'sent-thanks', 'draft-weekly')"));
+    if (!query.exec()) {
+        assignError(error, QStringLiteral("Cannot remove sample preview messages"), query.lastError());
+        return false;
+    }
+    return true;
+}
+
 bool MailStore::initializeSchema(QString *error)
 {
     QSqlQuery versionQuery(m_database);
@@ -428,7 +586,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 4) {
+    if (version > 5) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -558,6 +716,34 @@ bool MailStore::initializeSchema(QString *error)
             return false;
         }
     }
+    if (version < 5) {
+        if (!m_database.transaction()) {
+            assignError(error, QStringLiteral("Cannot start account sync-state migration"),
+                        m_database.lastError());
+            return false;
+        }
+        QSqlQuery schema(m_database);
+        const QStringList statements{
+            QStringLiteral(
+                "CREATE TABLE account_sync_state ("
+                "account_id TEXT PRIMARY KEY NOT NULL, cursor TEXT NOT NULL DEFAULT '', "
+                "uid_validity TEXT NOT NULL DEFAULT '', last_synced_at TEXT NOT NULL)"),
+            QStringLiteral("PRAGMA user_version=5")
+        };
+        for (const QString &statement : statements) {
+            if (!schema.exec(statement)) {
+                assignError(error, QStringLiteral("Cannot migrate account sync state"), schema.lastError());
+                m_database.rollback();
+                return false;
+            }
+        }
+        if (!m_database.commit()) {
+            assignError(error, QStringLiteral("Cannot commit account sync-state migration"),
+                        m_database.lastError());
+            m_database.rollback();
+            return false;
+        }
+    }
     return true;
 }
 
@@ -566,14 +752,15 @@ bool MailStore::insertOrUpdateMessage(const QVariantMap &message, int sortOrder,
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
         "INSERT INTO messages (id, sender, address, initials, subject, preview, body, time_label, "
-        "folder, avatar_color, unread, starred, sort_order) "
+        "folder, avatar_color, unread, starred, sort_order, account_id, remote_id, received_at) "
         "VALUES (:id, :sender, :address, :initials, :subject, :preview, :body, :time_label, "
-        ":folder, :avatar_color, :unread, :starred, :sort_order) "
+        ":folder, :avatar_color, :unread, :starred, :sort_order, :account_id, :remote_id, :received_at) "
         "ON CONFLICT(id) DO UPDATE SET sender=excluded.sender, address=excluded.address, "
         "initials=excluded.initials, subject=excluded.subject, preview=excluded.preview, "
         "body=excluded.body, time_label=excluded.time_label, folder=excluded.folder, "
         "avatar_color=excluded.avatar_color, unread=excluded.unread, starred=excluded.starred, "
-        "sort_order=excluded.sort_order"));
+        "sort_order=excluded.sort_order, account_id=excluded.account_id, "
+        "remote_id=excluded.remote_id, received_at=excluded.received_at"));
     bindMessage(query, message, sortOrder);
     if (!query.exec()) {
         assignError(error, QStringLiteral("Cannot save cached message"), query.lastError());

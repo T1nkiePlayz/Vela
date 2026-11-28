@@ -9,6 +9,7 @@ public:
 
     static QString gmailRefreshTokenKind(const QString &clientId);
     static QString legacyGmailRefreshTokenKind();
+    static QString purelyMailPasswordKind();
 
     virtual bool store(const QString &accountId,
                        const QString &kind,

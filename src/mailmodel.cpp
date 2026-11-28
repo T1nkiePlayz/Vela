@@ -3,6 +3,7 @@
 
 #include <QDateTime>
 #include <QSet>
+#include <QTimeZone>
 
 MailModel::MailModel(MailStore *store, QObject *parent)
     : QAbstractListModel(parent)
@@ -21,7 +22,10 @@ MailModel::MailModel(MailStore *store, QObject *parent)
             QStringLiteral("inbox"),
             QStringLiteral("#8b79e8"),
             true,
-            true
+            true,
+            {},
+            {},
+            {}
         },
         {
             QStringLiteral("daniel-notes"),
@@ -35,7 +39,10 @@ MailModel::MailModel(MailStore *store, QObject *parent)
             QStringLiteral("inbox"),
             QStringLiteral("#e2a36f"),
             true,
-            false
+            false,
+            {},
+            {},
+            {}
         },
         {
             QStringLiteral("weekend-plan"),
@@ -49,7 +56,10 @@ MailModel::MailModel(MailStore *store, QObject *parent)
             QStringLiteral("inbox"),
             QStringLiteral("#6fae99"),
             true,
-            false
+            false,
+            {},
+            {},
+            {}
         },
         {
             QStringLiteral("studio-receipt"),
@@ -63,7 +73,10 @@ MailModel::MailModel(MailStore *store, QObject *parent)
             QStringLiteral("inbox"),
             QStringLiteral("#d77d89"),
             false,
-            false
+            false,
+            {},
+            {},
+            {}
         },
         {
             QStringLiteral("release-checklist"),
@@ -77,7 +90,10 @@ MailModel::MailModel(MailStore *store, QObject *parent)
             QStringLiteral("inbox"),
             QStringLiteral("#5b91b6"),
             false,
-            true
+            true,
+            {},
+            {},
+            {}
         },
         {
             QStringLiteral("flight-update"),
@@ -91,7 +107,10 @@ MailModel::MailModel(MailStore *store, QObject *parent)
             QStringLiteral("inbox"),
             QStringLiteral("#7294b9"),
             false,
-            false
+            false,
+            {},
+            {},
+            {}
         },
         {
             QStringLiteral("sent-thanks"),
@@ -105,7 +124,10 @@ MailModel::MailModel(MailStore *store, QObject *parent)
             QStringLiteral("sent"),
             QStringLiteral("#8b79e8"),
             false,
-            false
+            false,
+            {},
+            {},
+            {}
         },
         {
             QStringLiteral("draft-weekly"),
@@ -119,18 +141,30 @@ MailModel::MailModel(MailStore *store, QObject *parent)
             QStringLiteral("drafts"),
             QStringLiteral("#8b79e8"),
             false,
-            false
+            false,
+            {},
+            {},
+            {}
         }
     };
 
     if (m_store) {
-        QList<QVariantMap> storedMessages;
+        QList<MailAccount> accounts;
         QString error;
+        if (!m_store->loadAccounts(&accounts, &error)) {
+            m_initializationError = error;
+            return;
+        }
+        if (!accounts.isEmpty() && !m_store->removePreviewMessages(&error)) {
+            m_initializationError = error;
+            return;
+        }
+        QList<QVariantMap> storedMessages;
         if (!m_store->loadMessages(&storedMessages, &error)) {
             m_initializationError = error;
             return;
         }
-        if (storedMessages.isEmpty()) {
+        if (storedMessages.isEmpty() && accounts.isEmpty()) {
             QList<QVariantMap> samples;
             samples.reserve(m_messages.size());
             for (const Message &message : m_messages) {
@@ -349,13 +383,51 @@ void MailModel::sendMessage(const QString &to, const QString &subject, const QSt
         QStringLiteral("sent"),
         QStringLiteral("#8b79e8"),
         false,
-        false
+        false,
+        {},
+        {},
+        {}
     });
     if (!persistMessage(0)) {
         m_messages.removeFirst();
         return;
     }
     m_selectedId = id;
+    rebuildVisibleRows();
+    emit selectedMessageChanged();
+    emit unreadCountChanged();
+}
+
+void MailModel::reload()
+{
+    if (!m_store) {
+        return;
+    }
+    QList<MailAccount> accounts;
+    QString error;
+    if (!m_store->loadAccounts(&accounts, &error)) {
+        emit storageError(error);
+        return;
+    }
+    if (!accounts.isEmpty() && !m_store->removePreviewMessages(&error)) {
+        emit storageError(error);
+        return;
+    }
+    QList<QVariantMap> storedMessages;
+    if (!m_store->loadMessages(&storedMessages, &error)) {
+        emit storageError(error);
+        return;
+    }
+
+    const QString selectedId = m_selectedId;
+    m_messages.clear();
+    m_messages.reserve(storedMessages.size());
+    for (const QVariantMap &message : storedMessages) {
+        m_messages.append(fromVariantMap(message));
+    }
+    m_selectedId = indexForId(selectedId) >= 0
+                       ? selectedId
+                       : (m_messages.isEmpty() ? QString{} : m_messages.first().id);
     rebuildVisibleRows();
     emit selectedMessageChanged();
     emit unreadCountChanged();
@@ -423,7 +495,10 @@ QVariantMap MailModel::toVariantMap(const Message &message) const
         {QStringLiteral("unread"), message.unread},
         {QStringLiteral("starred"), message.starred},
         {QStringLiteral("avatarColor"), message.avatarColor},
-        {QStringLiteral("messageFolder"), message.folder}
+        {QStringLiteral("messageFolder"), message.folder},
+        {QStringLiteral("accountId"), message.accountId},
+        {QStringLiteral("remoteId"), message.remoteId},
+        {QStringLiteral("receivedAt"), message.receivedAt}
     };
 }
 
@@ -441,7 +516,10 @@ MailModel::Message MailModel::fromVariantMap(const QVariantMap &message) const
         message.value(QStringLiteral("messageFolder")).toString(),
         message.value(QStringLiteral("avatarColor")).toString(),
         message.value(QStringLiteral("unread")).toBool(),
-        message.value(QStringLiteral("starred")).toBool()
+        message.value(QStringLiteral("starred")).toBool(),
+        message.value(QStringLiteral("accountId")).toString(),
+        message.value(QStringLiteral("remoteId")).toString(),
+        message.value(QStringLiteral("receivedAt")).toString()
     };
 }
 
