@@ -252,7 +252,16 @@ QString MailModel::initializationError() const
 QVariantMap MailModel::selectedMessage() const
 {
     const int index = indexForId(m_selectedId);
-    return index < 0 ? QVariantMap{} : toVariantMap(m_messages.at(index));
+    if (index < 0) {
+        return {};
+    }
+    const Message &message = m_messages.at(index);
+    QVariantMap selected = toVariantMap(message);
+    selected.insert(QStringLiteral("bodyLoading"), message.bodyLoading);
+    selected.insert(QStringLiteral("bodyError"), message.bodyError);
+    selected.insert(QStringLiteral("fullBodySupported"),
+                    m_fullBodySupportedAccounts.contains(message.accountId));
+    return selected;
 }
 
 int MailModel::unreadCount() const
@@ -323,6 +332,12 @@ void MailModel::openMessage(const QString &id)
         emit unreadCountChanged();
     }
     selectMessage(id);
+    requestFullBody(id);
+}
+
+void MailModel::retryFullBody(const QString &id)
+{
+    requestFullBody(id);
 }
 
 void MailModel::selectMessage(const QString &id)
@@ -333,6 +348,33 @@ void MailModel::selectMessage(const QString &id)
 
     m_selectedId = id;
     emit selectedMessageChanged();
+}
+
+void MailModel::completeFullBodyFetch(const QString &messageId,
+                                      const QString &plainText,
+                                      const QString &error)
+{
+    const int index = indexForId(messageId);
+    if (index < 0) {
+        return;
+    }
+    Message &message = m_messages[index];
+    message.bodyLoading = false;
+    message.bodyError.clear();
+    if (!error.isEmpty()) {
+        message.bodyError = error;
+    } else {
+        if (!m_store) {
+            message.bodyError = QStringLiteral("Local mail storage is unavailable.");
+        } else if (m_store->saveFullBody(message.id, message.accountId, message.remoteId,
+                                         plainText, &message.bodyError)) {
+            message.fullBody = plainText;
+            message.fullBodyLoaded = true;
+        }
+    }
+    if (m_selectedId == messageId) {
+        emit selectedMessageChanged();
+    }
 }
 
 void MailModel::toggleStar(const QString &id)
@@ -413,6 +455,12 @@ void MailModel::reload()
         emit storageError(error);
         return;
     }
+    m_fullBodySupportedAccounts.clear();
+    for (const MailAccount &account : accounts) {
+        if (account.enabled && account.provider == MailProvider::Gmail) {
+            m_fullBodySupportedAccounts.insert(account.id);
+        }
+    }
     QList<QVariantMap> storedMessages;
     if (!m_store->loadMessages(&storedMessages, &error)) {
         emit storageError(error);
@@ -453,7 +501,8 @@ bool MailModel::matches(const Message &message) const
     }
 
     const QString haystack = QStringList{
-        message.from, message.address, message.subject, message.preview, message.body
+        message.from, message.address, message.subject, message.preview, message.body,
+        message.fullBody
     }.join(u' ');
     return haystack.contains(query, Qt::CaseInsensitive);
 }
@@ -498,7 +547,9 @@ QVariantMap MailModel::toVariantMap(const Message &message) const
         {QStringLiteral("messageFolder"), message.folder},
         {QStringLiteral("accountId"), message.accountId},
         {QStringLiteral("remoteId"), message.remoteId},
-        {QStringLiteral("receivedAt"), message.receivedAt}
+        {QStringLiteral("receivedAt"), message.receivedAt},
+        {QStringLiteral("fullBody"), message.fullBody},
+        {QStringLiteral("fullBodyLoaded"), message.fullBodyLoaded}
     };
 }
 
@@ -519,8 +570,29 @@ MailModel::Message MailModel::fromVariantMap(const QVariantMap &message) const
         message.value(QStringLiteral("starred")).toBool(),
         message.value(QStringLiteral("accountId")).toString(),
         message.value(QStringLiteral("remoteId")).toString(),
-        message.value(QStringLiteral("receivedAt")).toString()
+        message.value(QStringLiteral("receivedAt")).toString(),
+        message.value(QStringLiteral("fullBody")).toString(),
+        message.value(QStringLiteral("fullBodyLoaded")).toBool()
     };
+}
+
+void MailModel::requestFullBody(const QString &id)
+{
+    const int index = indexForId(id);
+    if (index < 0) {
+        return;
+    }
+    Message &message = m_messages[index];
+    if (message.accountId.isEmpty() || message.remoteId.isEmpty()
+        || message.fullBodyLoaded || message.bodyLoading) {
+        return;
+    }
+    message.bodyLoading = true;
+    message.bodyError.clear();
+    if (m_selectedId == id) {
+        emit selectedMessageChanged();
+    }
+    emit fullBodyRequested(message.id, message.accountId, message.remoteId);
 }
 
 bool MailModel::persistMessage(int index)

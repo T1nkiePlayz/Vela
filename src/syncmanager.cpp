@@ -67,6 +67,141 @@ void SyncManager::cancelAccountSync(const QString &accountId)
     if (cancellation != m_cancellationTokens.cend()) {
         cancellation.value()->store(true, std::memory_order_relaxed);
     }
+    for (auto it = m_activeBodyRequests.begin(); it != m_activeBodyRequests.end(); ++it) {
+        if (it->accountId == accountId && it->cancellation) {
+            it->cancellation->store(true, std::memory_order_relaxed);
+        }
+    }
+}
+
+void SyncManager::fetchFullBody(const QString &messageId,
+                                const QString &accountId,
+                                const QString &remoteId)
+{
+    if (m_activeBodyRequests.contains(messageId)) {
+        return;
+    }
+    if (!m_store || !m_credentialVault) {
+        emit fullBodyFetched(messageId, {},
+                             QStringLiteral("Mail storage or the desktop keyring is unavailable."));
+        return;
+    }
+
+    QList<MailAccount> accounts;
+    QString error;
+    if (!m_store->loadAccounts(&accounts, &error)) {
+        emit fullBodyFetched(messageId, {},
+                             QStringLiteral("Cannot load mail account: %1").arg(error));
+        return;
+    }
+    const auto accountIt = std::find_if(accounts.cbegin(), accounts.cend(),
+                                        [&accountId](const MailAccount &account) {
+        return account.id == accountId && account.enabled;
+    });
+    if (accountIt == accounts.cend()) {
+        emit fullBodyFetched(messageId, {},
+                             QStringLiteral("This message's account is no longer available."));
+        return;
+    }
+    const MailAccount account = *accountIt;
+    if (account.provider != MailProvider::Gmail) {
+        emit fullBodyFetched(messageId, {},
+                             QStringLiteral("Full-message retrieval is currently available only for Gmail."));
+        return;
+    }
+    if (remoteId.trimmed().isEmpty()) {
+        emit fullBodyFetched(messageId, {},
+                             QStringLiteral("This message has no provider message ID."));
+        return;
+    }
+
+    const SyncCancellationToken cancellation = std::make_shared<std::atomic_bool>(false);
+    m_activeBodyRequests.insert(messageId, ActiveBodyRequest{accountId, cancellation});
+    const CachedAccessToken cachedToken = m_gmailAccessTokens.value(accountId);
+    CredentialVault *vault = m_credentialVault;
+    QPointer<SyncManager> self(this);
+    const GmailSyncEndpoints endpoints = m_gmailEndpoints;
+    m_workerPool.start(QRunnable::create(
+        [self, vault, account, messageId, remoteId, cachedToken, endpoints, cancellation]() {
+            MailFullBodyResult result;
+            QString refreshToken;
+            bool found = false;
+            QString credentialError;
+            if (cancellation->load(std::memory_order_relaxed)) {
+                result.error = QStringLiteral("Message retrieval cancelled because the account is being removed.");
+            } else if (!vault->load(account.id, gmailCredentialKind(account), &refreshToken,
+                                    &found, &credentialError)
+                       || !found || refreshToken.isEmpty()) {
+                result.error = credentialError.isEmpty()
+                    ? QStringLiteral("Gmail refresh token is not available in the desktop keyring.")
+                    : QStringLiteral("Cannot read the Gmail credential: %1").arg(credentialError);
+            } else if (cancellation->load(std::memory_order_relaxed)) {
+                result.error = QStringLiteral("Message retrieval cancelled because the account is being removed.");
+            } else {
+                const bool cacheMatches = cachedToken.clientId
+                    == (account.oauthCredentialClientId.isEmpty()
+                            ? account.oauthClientId : account.oauthCredentialClientId);
+                result = GmailSyncClient(endpoints).fetchPlainTextBody(
+                    account, refreshToken, remoteId,
+                    cacheMatches ? cachedToken.value : QString{},
+                    cacheMatches ? cachedToken.expiresAt : QDateTime{},
+                    cancellation);
+            }
+            refreshToken.clear();
+
+            if (!self) {
+                return;
+            }
+            QMetaObject::invokeMethod(self, [self, messageId, account, result, cancellation]() {
+                if (self) {
+                    self->completeBodyFetch(messageId, account, result, cancellation);
+                }
+            }, Qt::QueuedConnection);
+        }));
+}
+
+void SyncManager::completeBodyFetch(const QString &messageId,
+                                    const MailAccount &account,
+                                    const MailFullBodyResult &result,
+                                    const SyncCancellationToken &cancellation)
+{
+    const auto request = m_activeBodyRequests.find(messageId);
+    if (request == m_activeBodyRequests.end() || request->accountId != account.id
+        || request->cancellation != cancellation) {
+        return;
+    }
+    m_activeBodyRequests.erase(request);
+    if (cancellation->load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    QList<MailAccount> accounts;
+    QString error;
+    if (!m_store || !m_store->loadAccounts(&accounts, &error)) {
+        emit fullBodyFetched(messageId, {},
+                             error.isEmpty() ? QStringLiteral("Mail storage is unavailable.")
+                                             : QStringLiteral("Cannot verify the account: %1").arg(error));
+        return;
+    }
+    const QString clientId = account.oauthCredentialClientId.isEmpty()
+        ? account.oauthClientId : account.oauthCredentialClientId;
+    const bool accountStillConfigured = std::any_of(
+        accounts.cbegin(), accounts.cend(), [&account, &clientId](const MailAccount &configured) {
+            const QString configuredClientId = configured.oauthCredentialClientId.isEmpty()
+                ? configured.oauthClientId : configured.oauthCredentialClientId;
+            return configured.id == account.id && configured.enabled
+                && configured.provider == MailProvider::Gmail
+                && configuredClientId == clientId;
+        });
+    if (!accountStillConfigured) {
+        return;
+    }
+    if (!result.accessToken.isEmpty()) {
+        m_gmailAccessTokens.insert(account.id,
+                                   CachedAccessToken{clientId, result.accessToken,
+                                                     result.accessTokenExpiresAt});
+    }
+    emit fullBodyFetched(messageId, result.plainText, result.error);
 }
 
 void SyncManager::pruneAccountTokens()

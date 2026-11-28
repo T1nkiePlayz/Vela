@@ -218,6 +218,11 @@ public:
                             m_initialListBlocked = true;
                             return;
                         }
+                        if (m_blockFullMessage
+                            && request.path.contains("format=full")) {
+                            m_fullMessageBlocked = true;
+                            return;
+                        }
                         responseBody = responseFor(request);
                     }
                     const QByteArray response = QByteArrayLiteral("HTTP/1.1 ")
@@ -242,9 +247,15 @@ public:
     {
         m_injectMessageDuringInitialEnumeration = true;
     }
+    void setFullMessageResponse(const QByteArray &response)
+    {
+        m_fullMessageResponse = response;
+    }
     void returnLargeFinalHistoryPage() { m_largeFinalHistoryPage = true; }
     void blockInitialList() { m_blockInitialList = true; }
+    void blockFullMessage() { m_blockFullMessage = true; }
     bool initialListBlocked() const { return m_initialListBlocked; }
+    bool fullMessageBlocked() const { return m_fullMessageBlocked; }
     QList<Request> requests() const { return m_requests; }
     QUrl url(const QString &path) const
     {
@@ -259,6 +270,9 @@ private:
             return R"({"access_token":"fixture-access-token","expires_in":3600,"token_type":"Bearer"})";
         }
         if (request.path.startsWith("/gmail/v1/users/me/messages/")) {
+            if (request.path.contains("format=full") && !m_fullMessageResponse.isEmpty()) {
+                return m_fullMessageResponse;
+            }
             const QString id = QString::fromUtf8(request.path.mid(
                 QByteArrayLiteral("/gmail/v1/users/me/messages/").size())).section('?', 0, 0);
             return QStringLiteral(
@@ -322,6 +336,9 @@ private:
     bool m_largeFinalHistoryPage = false;
     bool m_blockInitialList = false;
     bool m_initialListBlocked = false;
+    bool m_blockFullMessage = false;
+    bool m_fullMessageBlocked = false;
+    QByteArray m_fullMessageResponse;
     bool m_rejectFirstApiRequest = false;
     bool m_rejectedApiRequest = false;
 };
@@ -674,11 +691,17 @@ private slots:
             MailSyncState firstState{QStringLiteral("100"), {}};
             QVERIFY2(store.applySyncBatch(account.id, {remoteMessage}, firstState, &error),
                      qPrintable(error));
+            const QString fullBody = QStringLiteral("A message body fetched on demand.");
+            QVERIFY2(store.saveFullBody(QStringLiteral("gmail:sync-account:m1"), account.id,
+                                        QStringLiteral("m1"), fullBody, &error),
+                     qPrintable(error));
             QList<QVariantMap> messages;
             QVERIFY2(store.loadMessages(&messages, &error), qPrintable(error));
             QCOMPARE(messages.size(), 1);
             QCOMPARE(messages.first().value(QStringLiteral("remoteId")).toString(),
                      QStringLiteral("m1"));
+            QCOMPARE(messages.first().value(QStringLiteral("fullBody")).toString(), fullBody);
+            QVERIFY(messages.first().value(QStringLiteral("fullBodyLoaded")).toBool());
 
             QVariantMap localState = messages.first();
             localState.insert(QStringLiteral("unread"), false);
@@ -691,6 +714,9 @@ private slots:
             MailSyncState secondState{QStringLiteral("101"), {}};
             QVERIFY2(store.applySyncBatch(account.id, {remoteMessage}, secondState, &error),
                      qPrintable(error));
+            QVERIFY2(store.loadMessages(&messages, &error), qPrintable(error));
+            QCOMPARE(messages.first().value(QStringLiteral("fullBody")).toString(), fullBody);
+            QVERIFY(messages.first().value(QStringLiteral("fullBodyLoaded")).toBool());
             MailSyncState savedState;
             QVERIFY2(store.loadSyncState(account.id, &savedState, &error), qPrintable(error));
             QCOMPARE(savedState.cursor, QStringLiteral("101"));
@@ -718,12 +744,87 @@ private slots:
             QVERIFY2(store.loadMessages(&messages, &error), qPrintable(error));
             QCOMPARE(messages.size(), 1);
             QVERIFY(messages.first().value(QStringLiteral("starred")).toBool());
+            QCOMPARE(messages.first().value(QStringLiteral("fullBody")).toString(),
+                     QStringLiteral("A message body fetched on demand."));
+            QVERIFY(messages.first().value(QStringLiteral("fullBodyLoaded")).toBool());
             QVERIFY2(store.removeAccount(account.id, &error), qPrintable(error));
             QVERIFY2(store.loadSyncState(account.id, &savedState, &error), qPrintable(error));
             QVERIFY(savedState.cursor.isEmpty());
             QVERIFY2(store.loadMessages(&messages, &error), qPrintable(error));
             QCOMPARE(messages.size(), 1);
         }
+    }
+
+    void gmailFullBodyFetchUsesPlainTextAndDoesNotRenderHtml()
+    {
+        MockGmailServer server;
+        QVERIFY(server.isListening());
+        GmailSyncEndpoints endpoints;
+        endpoints.tokenUrl = server.url(QStringLiteral("/token"));
+        endpoints.apiBaseUrl = server.url(QStringLiteral("/gmail/v1"));
+        MailAccount account;
+        account.id = QStringLiteral("body-fetch-account");
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+        account.oauthClientId = QStringLiteral("desktop-client.apps.googleusercontent.com");
+        account.oauthCredentialClientId = account.oauthClientId;
+
+        const QByteArray plainText = QByteArrayLiteral("first line\r\nsecond line <tag>");
+        const QByteArray encodedPlainText =
+            plainText.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+        server.setFullMessageResponse(QJsonDocument(QJsonObject{
+            {QStringLiteral("payload"), QJsonObject{
+                 {QStringLiteral("mimeType"), QStringLiteral("multipart/alternative")},
+                 {QStringLiteral("parts"), QJsonArray{
+                      QJsonObject{
+                          {QStringLiteral("mimeType"), QStringLiteral("text/html")},
+                          {QStringLiteral("body"), QJsonObject{
+                               {QStringLiteral("data"), QStringLiteral("PGI+bm90IHJlbmRlcmVkPC9iPg")}}}},
+                      QJsonObject{
+                          {QStringLiteral("mimeType"), QStringLiteral("text/plain")},
+                          {QStringLiteral("body"), QJsonObject{
+                               {QStringLiteral("data"), QString::fromLatin1(encodedPlainText)}}}}
+                  }}
+             }}
+        }).toJson(QJsonDocument::Compact));
+
+        GmailSyncClient client(endpoints);
+        MailFullBodyResult plainResult;
+        std::atomic_bool plainFinished = false;
+        std::thread plainWorker([&]() {
+            plainResult = client.fetchPlainTextBody(
+                account, QStringLiteral("fixture-refresh-token"), QStringLiteral("message-1"));
+            plainFinished.store(true);
+        });
+        QVERIFY(waitForWorker(plainFinished, plainWorker));
+        QVERIFY2(plainResult.succeeded, qPrintable(plainResult.error));
+        QCOMPARE(plainResult.plainText, QStringLiteral("first line\nsecond line <tag>"));
+        const auto firstRequests = server.requests();
+        const auto firstBodyRequest = std::find_if(
+            firstRequests.cbegin(), firstRequests.cend(), [](const auto &request) {
+                return request.path.contains("format=full");
+            });
+        QVERIFY(firstBodyRequest != firstRequests.cend());
+        QCOMPARE(firstBodyRequest->authorization, QByteArrayLiteral("Bearer fixture-access-token"));
+
+        server.setFullMessageResponse(QJsonDocument(QJsonObject{
+            {QStringLiteral("payload"), QJsonObject{
+                 {QStringLiteral("mimeType"), QStringLiteral("text/html")},
+                 {QStringLiteral("body"), QJsonObject{
+                      {QStringLiteral("data"), QStringLiteral("PGI+c2VjcmV0PC9iPg")}}}
+             }}
+        }).toJson(QJsonDocument::Compact));
+        MailFullBodyResult htmlResult;
+        std::atomic_bool htmlFinished = false;
+        std::thread htmlWorker([&]() {
+            htmlResult = client.fetchPlainTextBody(
+                account, QStringLiteral("fixture-refresh-token"), QStringLiteral("message-2"));
+            htmlFinished.store(true);
+        });
+        QVERIFY(waitForWorker(htmlFinished, htmlWorker));
+        QVERIFY2(htmlResult.succeeded, qPrintable(htmlResult.error));
+        QVERIFY(htmlResult.plainText.contains(QStringLiteral("HTML content was not rendered")));
+        QVERIFY(!htmlResult.plainText.contains(QStringLiteral("secret")));
     }
 
     void gmailSyncRefreshesAndUsesIncrementalHistory()
@@ -1038,6 +1139,16 @@ private slots:
         MockGmailServer server;
         QVERIFY(server.isListening());
         server.simulateMessageDuringInitialEnumeration();
+        const QString cachedBody = QStringLiteral("Full Gmail body cached locally.");
+        server.setFullMessageResponse(QJsonDocument(QJsonObject{
+            {QStringLiteral("payload"), QJsonObject{
+                 {QStringLiteral("mimeType"), QStringLiteral("text/plain")},
+                 {QStringLiteral("body"), QJsonObject{
+                      {QStringLiteral("data"),
+                       QString::fromLatin1(cachedBody.toUtf8().toBase64(
+                           QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals))}}}
+             }}
+        }).toJson(QJsonDocument::Compact));
         GmailSyncEndpoints gmailEndpoints;
         gmailEndpoints.tokenUrl = server.url(QStringLiteral("/token"));
         gmailEndpoints.apiBaseUrl = server.url(QStringLiteral("/gmail/v1"));
@@ -1061,6 +1172,10 @@ private slots:
         QVERIFY2(model.initializationError().isEmpty(), qPrintable(model.initializationError()));
         SyncManager manager(&store, &vault, gmailEndpoints);
         connect(&manager, &SyncManager::messagesUpdated, &model, &MailModel::reload);
+        connect(&model, &MailModel::fullBodyRequested,
+                &manager, &SyncManager::fetchFullBody);
+        connect(&manager, &SyncManager::fullBodyFetched,
+                &model, &MailModel::completeFullBodyFetch);
 
         manager.syncNow();
         QTRY_VERIFY_WITH_TIMEOUT(!manager.busy(), 10'000);
@@ -1068,9 +1183,26 @@ private slots:
         QCOMPARE(model.data(model.index(0), MailModel::SubjectRole).toString(),
                  QStringLiteral("Fixture subject m1"));
 
+        model.openMessage(QStringLiteral("gmail:sync-manager-gmail:m1"));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            model.selectedMessage().value(QStringLiteral("fullBodyLoaded")).toBool(), 10'000);
+        QCOMPARE(model.selectedMessage().value(QStringLiteral("fullBody")).toString(), cachedBody);
+
         manager.syncNow();
         QTRY_VERIFY_WITH_TIMEOUT(!manager.busy(), 10'000);
         QCOMPARE(model.rowCount(), 2);
+        QCOMPARE(model.selectedMessage().value(QStringLiteral("fullBody")).toString(), cachedBody);
+        QVERIFY(model.selectedMessage().value(QStringLiteral("fullBodyLoaded")).toBool());
+        QList<QVariantMap> storedMessages;
+        QVERIFY2(store.loadMessages(&storedMessages, &error), qPrintable(error));
+        const auto cachedMessage = std::find_if(
+            storedMessages.cbegin(), storedMessages.cend(), [](const QVariantMap &message) {
+                return message.value(QStringLiteral("remoteId")).toString()
+                    == QStringLiteral("m1");
+            });
+        QVERIFY(cachedMessage != storedMessages.cend());
+        QCOMPARE(cachedMessage->value(QStringLiteral("fullBody")).toString(), cachedBody);
+        QVERIFY(cachedMessage->value(QStringLiteral("fullBodyLoaded")).toBool());
         const QList<MockGmailServer::Request> requests = server.requests();
         QCOMPARE(std::count_if(requests.cbegin(), requests.cend(), [](const auto &request) {
             return request.path.startsWith("/token");
@@ -1139,6 +1271,77 @@ private slots:
                                 .arg(requestsAtCancellation.size())
                                 .arg(requestsAfterCancellation.size())
                                 .arg(pathsAfterCancellation.join(u'\n'))));
+    }
+
+    void removingAccountCancelsBlockedFullBodyFetch()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MockGmailServer server;
+        QVERIFY(server.isListening());
+        server.blockFullMessage();
+        GmailSyncEndpoints gmailEndpoints;
+        gmailEndpoints.tokenUrl = server.url(QStringLiteral("/token"));
+        gmailEndpoints.apiBaseUrl = server.url(QStringLiteral("/gmail/v1"));
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error),
+                 qPrintable(error));
+        MailAccount account;
+        account.id = QStringLiteral("cancelled-body-account");
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+        account.oauthClientId = QStringLiteral("desktop-client.apps.googleusercontent.com");
+        account.oauthCredentialClientId = account.oauthClientId;
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        QVERIFY(vault.store(account.id,
+                            CredentialVault::gmailRefreshTokenKind(account.oauthClientId),
+                            QStringLiteral("fixture-refresh-token"), &error));
+        const QVariantMap message{
+            {QStringLiteral("messageId"), QStringLiteral("gmail:cancelled-body-account:m1")},
+            {QStringLiteral("accountId"), account.id},
+            {QStringLiteral("remoteId"), QStringLiteral("m1")},
+            {QStringLiteral("sender"), QStringLiteral("Sender")},
+            {QStringLiteral("address"), QStringLiteral("sender@example.test")},
+            {QStringLiteral("initials"), QStringLiteral("S")},
+            {QStringLiteral("subject"), QStringLiteral("Fixture")},
+            {QStringLiteral("preview"), QStringLiteral("Preview")},
+            {QStringLiteral("body"), QStringLiteral("Preview")},
+            {QStringLiteral("time"), QStringLiteral("8:53 AM")},
+            {QStringLiteral("messageFolder"), QStringLiteral("inbox")},
+            {QStringLiteral("avatarColor"), QStringLiteral("#8b79e8")},
+            {QStringLiteral("unread"), false},
+            {QStringLiteral("starred"), false}
+        };
+        QVERIFY2(store.applySyncBatch(account.id, {message}, {}, &error), qPrintable(error));
+
+        MailModel model(&store);
+        AccountManager accountManager(&store, &vault);
+        SyncManager syncManager(&store, &vault, gmailEndpoints);
+        accountManager.setSyncManager(&syncManager);
+        connect(&accountManager, &AccountManager::accountsChanged,
+                &model, &MailModel::reload);
+        connect(&model, &MailModel::fullBodyRequested,
+                &syncManager, &SyncManager::fetchFullBody);
+        QSignalSpy bodyFetched(&syncManager, &SyncManager::fullBodyFetched);
+
+        model.openMessage(QStringLiteral("gmail:cancelled-body-account:m1"));
+        QTRY_VERIFY_WITH_TIMEOUT(server.fullMessageBlocked(), 5'000);
+        QVERIFY(model.selectedMessage().value(QStringLiteral("bodyLoading")).toBool());
+        const int requestCountAtCancellation = server.requests().size();
+        QVERIFY(requestCountAtCancellation >= 2);
+
+        QVERIFY2(accountManager.removeAccount(account.id), qPrintable(accountManager.lastError()));
+        QTest::qWait(300);
+        QCOMPARE(bodyFetched.size(), 0);
+        QCOMPARE(server.requests().size(), requestCountAtCancellation);
+        QVERIFY(!model.selectedMessage().value(QStringLiteral("fullBodyLoaded")).toBool());
+        QVERIFY(!model.selectedMessage().value(QStringLiteral("bodyLoading")).toBool());
+        QList<QVariantMap> cachedMessages;
+        QVERIFY2(store.loadMessages(&cachedMessages, &error), qPrintable(error));
+        QCOMPARE(cachedMessages.size(), 1);
+        QVERIFY(!cachedMessages.first().value(QStringLiteral("fullBodyLoaded")).toBool());
     }
 
     void purelyMailPasswordIsStoredAndRemovedThroughVault()

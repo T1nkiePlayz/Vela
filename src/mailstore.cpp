@@ -33,6 +33,13 @@ void bindMessage(QSqlQuery &query, const QVariantMap &message, int sortOrder)
     query.bindValue(QStringLiteral(":subject"), message.value(QStringLiteral("subject")));
     query.bindValue(QStringLiteral(":preview"), message.value(QStringLiteral("preview")));
     query.bindValue(QStringLiteral(":body"), message.value(QStringLiteral("body")));
+    QString fullBody = message.value(QStringLiteral("fullBody")).toString();
+    if (fullBody.isNull()) {
+        fullBody = QStringLiteral("");
+    }
+    query.bindValue(QStringLiteral(":full_body"), fullBody);
+    query.bindValue(QStringLiteral(":full_body_loaded"),
+                    message.value(QStringLiteral("fullBodyLoaded")).toBool());
     query.bindValue(QStringLiteral(":time_label"), message.value(QStringLiteral("time")));
     query.bindValue(QStringLiteral(":folder"), message.value(QStringLiteral("messageFolder")));
     query.bindValue(QStringLiteral(":avatar_color"), message.value(QStringLiteral("avatarColor")));
@@ -122,7 +129,8 @@ bool MailStore::loadMessages(QList<QVariantMap> *messages, QString *error) const
 
     QSqlQuery query(m_database);
     if (!query.exec(QStringLiteral(
-            "SELECT id, sender, address, initials, subject, preview, body, time_label, "
+            "SELECT id, sender, address, initials, subject, preview, body, full_body, "
+            "full_body_loaded, time_label, "
             "folder, avatar_color, unread, starred, account_id, remote_id, received_at "
             "FROM messages ORDER BY sort_order, rowid"))) {
         assignError(error, QStringLiteral("Cannot read cached messages"), query.lastError());
@@ -139,14 +147,16 @@ bool MailStore::loadMessages(QList<QVariantMap> *messages, QString *error) const
             {QStringLiteral("subject"), query.value(4)},
             {QStringLiteral("preview"), query.value(5)},
             {QStringLiteral("body"), query.value(6)},
-            {QStringLiteral("time"), query.value(7)},
-            {QStringLiteral("messageFolder"), query.value(8)},
-            {QStringLiteral("avatarColor"), query.value(9)},
-            {QStringLiteral("unread"), query.value(10).toBool()},
-            {QStringLiteral("starred"), query.value(11).toBool()},
-            {QStringLiteral("accountId"), query.value(12)},
-            {QStringLiteral("remoteId"), query.value(13)},
-            {QStringLiteral("receivedAt"), query.value(14)}
+            {QStringLiteral("fullBody"), query.value(7)},
+            {QStringLiteral("fullBodyLoaded"), query.value(8).toBool()},
+            {QStringLiteral("time"), query.value(9)},
+            {QStringLiteral("messageFolder"), query.value(10)},
+            {QStringLiteral("avatarColor"), query.value(11)},
+            {QStringLiteral("unread"), query.value(12).toBool()},
+            {QStringLiteral("starred"), query.value(13).toBool()},
+            {QStringLiteral("accountId"), query.value(14)},
+            {QStringLiteral("remoteId"), query.value(15)},
+            {QStringLiteral("receivedAt"), query.value(16)}
         });
     }
     return true;
@@ -221,6 +231,34 @@ bool MailStore::saveMessage(const QVariantMap &message, int sortOrder, QString *
         assignError(error, QStringLiteral("Cannot commit cached message"), m_database.lastError());
         m_database.rollback();
         return false;
+    }
+    return true;
+}
+
+bool MailStore::saveFullBody(const QString &messageId,
+                             const QString &accountId,
+                             const QString &remoteId,
+                             const QString &fullBody,
+                             QString *error)
+{
+    if (!m_database.isOpen() || messageId.trimmed().isEmpty()
+        || accountId.trimmed().isEmpty() || remoteId.trimmed().isEmpty()) {
+        return accountError(error, QStringLiteral("A cached message and its account IDs are required."));
+    }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "UPDATE messages SET full_body = :full_body, full_body_loaded = 1 "
+        "WHERE id = :id AND account_id = :account_id AND remote_id = :remote_id"));
+    query.bindValue(QStringLiteral(":full_body"), fullBody);
+    query.bindValue(QStringLiteral(":id"), messageId);
+    query.bindValue(QStringLiteral(":account_id"), accountId);
+    query.bindValue(QStringLiteral(":remote_id"), remoteId);
+    if (!query.exec()) {
+        assignError(error, QStringLiteral("Cannot cache the full message body"), query.lastError());
+        return false;
+    }
+    if (query.numRowsAffected() == 0) {
+        return accountError(error, QStringLiteral("The message is no longer available in the local cache."));
     }
     return true;
 }
@@ -515,7 +553,9 @@ bool MailStore::applySyncBatch(const QString &accountId,
         }
 
         QSqlQuery exists(m_database);
-        exists.prepare(QStringLiteral("SELECT sort_order, unread, starred FROM messages WHERE id = :id"));
+        exists.prepare(QStringLiteral(
+            "SELECT sort_order, unread, starred, full_body, full_body_loaded "
+            "FROM messages WHERE id = :id"));
         exists.bindValue(QStringLiteral(":id"), message.value(QStringLiteral("messageId")));
         if (!exists.exec()) {
             assignError(error, QStringLiteral("Cannot inspect synchronized message"), exists.lastError());
@@ -527,6 +567,8 @@ bool MailStore::applySyncBatch(const QString &accountId,
             sortOrder = exists.value(0).toInt();
             message.insert(QStringLiteral("unread"), exists.value(1).toBool());
             message.insert(QStringLiteral("starred"), exists.value(2).toBool());
+            message.insert(QStringLiteral("fullBody"), exists.value(3).toString());
+            message.insert(QStringLiteral("fullBodyLoaded"), exists.value(4).toBool());
         }
         exists.finish();
         if (!insertOrUpdateMessage(message, sortOrder, error)) {
@@ -586,7 +628,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 5) {
+    if (version > 6) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -744,6 +786,46 @@ bool MailStore::initializeSchema(QString *error)
             return false;
         }
     }
+    if (version < 6) {
+        if (!m_database.transaction()) {
+            assignError(error, QStringLiteral("Cannot start full-message cache migration"),
+                        m_database.lastError());
+            return false;
+        }
+        QSqlQuery schema(m_database);
+        QStringList statements;
+        QSqlQuery messagesTable(m_database);
+        if (!messagesTable.exec(QStringLiteral(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"))) {
+            assignError(error, QStringLiteral("Cannot inspect the message table for body migration"),
+                        messagesTable.lastError());
+            m_database.rollback();
+            return false;
+        }
+        if (messagesTable.next()) {
+            statements.append(QStringLiteral(
+                "ALTER TABLE messages ADD COLUMN full_body TEXT NOT NULL DEFAULT ''"));
+            statements.append(QStringLiteral(
+                "ALTER TABLE messages ADD COLUMN full_body_loaded INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(full_body_loaded IN (0, 1))"));
+        }
+        messagesTable.finish();
+        statements.append(QStringLiteral("PRAGMA user_version=6"));
+        for (const QString &statement : statements) {
+            if (!schema.exec(statement)) {
+                assignError(error, QStringLiteral("Cannot migrate full-message cache"),
+                            schema.lastError());
+                m_database.rollback();
+                return false;
+            }
+        }
+        if (!m_database.commit()) {
+            assignError(error, QStringLiteral("Cannot commit full-message cache migration"),
+                        m_database.lastError());
+            m_database.rollback();
+            return false;
+        }
+    }
     return true;
 }
 
@@ -751,13 +833,16 @@ bool MailStore::insertOrUpdateMessage(const QVariantMap &message, int sortOrder,
 {
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
-        "INSERT INTO messages (id, sender, address, initials, subject, preview, body, time_label, "
+        "INSERT INTO messages (id, sender, address, initials, subject, preview, body, full_body, "
+        "full_body_loaded, time_label, "
         "folder, avatar_color, unread, starred, sort_order, account_id, remote_id, received_at) "
-        "VALUES (:id, :sender, :address, :initials, :subject, :preview, :body, :time_label, "
+        "VALUES (:id, :sender, :address, :initials, :subject, :preview, :body, :full_body, "
+        ":full_body_loaded, :time_label, "
         ":folder, :avatar_color, :unread, :starred, :sort_order, :account_id, :remote_id, :received_at) "
         "ON CONFLICT(id) DO UPDATE SET sender=excluded.sender, address=excluded.address, "
         "initials=excluded.initials, subject=excluded.subject, preview=excluded.preview, "
-        "body=excluded.body, time_label=excluded.time_label, folder=excluded.folder, "
+        "body=excluded.body, full_body=excluded.full_body, "
+        "full_body_loaded=excluded.full_body_loaded, time_label=excluded.time_label, folder=excluded.folder, "
         "avatar_color=excluded.avatar_color, unread=excluded.unread, starred=excluded.starred, "
         "sort_order=excluded.sort_order, account_id=excluded.account_id, "
         "remote_id=excluded.remote_id, received_at=excluded.received_at"));

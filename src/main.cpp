@@ -50,6 +50,10 @@ int main(int argc, char *argv[])
     accountManager.setSyncManager(&syncManager);
     QObject::connect(&syncManager, &SyncManager::messagesUpdated,
                      &mailbox, &MailModel::reload);
+    QObject::connect(&mailbox, &MailModel::fullBodyRequested,
+                     &syncManager, &SyncManager::fetchFullBody);
+    QObject::connect(&syncManager, &SyncManager::fullBodyFetched,
+                     &mailbox, &MailModel::completeFullBodyFetch);
     QObject::connect(&accountManager, &AccountManager::accountsChanged,
                      &mailbox, &MailModel::reload);
     QObject::connect(&accountManager, &AccountManager::accountsChanged,

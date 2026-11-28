@@ -35,9 +35,10 @@ available, but several everyday email features are not finished yet.
   using IMAP `UIDVALIDITY` and UIDs.
 - Reconcile provider mail about once a minute, with batches limited to 50
   messages per provider and network work bounded to 45 seconds per account.
-- Cache headers and small previews/snippets locally. PurelyMail fetches a
-  512-byte body-text range to form previews; full message bodies are not
-  downloaded.
+- Cache headers and small previews/snippets locally. Opening a Gmail message
+  fetches the Gmail message payload and caches only its extracted plain-text
+  body; HTML is never rendered and attachments are not presented or opened.
+  PurelyMail still shows its existing preview.
 - Add PurelyMail sender identities and choose a default sender.
 - Compose a message into the local Sent view. **SMTP delivery is not
   implemented**, so composing does not send mail.
@@ -50,6 +51,7 @@ Vela-stored keyring credentials, but preserves cached messages.
 ## Known limitations
 
 - Sending mail through SMTP
+- Full-message retrieval for PurelyMail, HTML rendering and attachments
 - IMAP IDLE or other push-based updates
 - Background/tray lifecycle and desktop notifications
 - Cache retention controls and a user-facing cache purge
@@ -99,13 +101,13 @@ Vela uses the XDG base directories (or their standard defaults):
 | Cache | `${XDG_CACHE_HOME:-$HOME/.cache}/vela` |
 
 The SQLite database currently stores cached message metadata and previews,
-account metadata, sync cursors and local-only read/star state. It is not
-encrypted.
+on-demand Gmail plain-text bodies, account metadata, sync cursors and
+local-only read/star state. It is not encrypted.
 Provider credentials, including Gmail refresh tokens, are stored in the
-desktop Secret Service keyring and not in SQLite. Gmail's OAuth flow currently
-requests Gmail modify access even though message bodies are not downloaded.
-Connecting Gmail also requires a desktop OAuth client ID and an available
-Secret Service implementation.
+desktop Secret Service keyring and not in SQLite. Gmail's OAuth flow requests
+the Gmail modify scope; on-demand message reading caches extracted plain-text
+bodies in the local database. Connecting Gmail also requires a desktop OAuth
+client ID and an available Secret Service implementation.
 
 Sync is limited to the configured Inbox; Vela does not send composed messages
 to a provider, and provider-side removals or read/star edits are not fully

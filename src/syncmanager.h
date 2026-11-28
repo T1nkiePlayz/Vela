@@ -33,12 +33,14 @@ public:
     bool busy() const;
     int reconciliationIntervalMs() const;
     Q_INVOKABLE void syncNow();
+    void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
     void cancelAccountSync(const QString &accountId);
     void pruneAccountTokens();
 
 signals:
     void statusChanged();
     void messagesUpdated();
+    void fullBodyFetched(const QString &messageId, const QString &plainText, const QString &error);
 
 private:
     struct CachedAccessToken {
@@ -47,7 +49,16 @@ private:
         QDateTime expiresAt;
     };
 
+    struct ActiveBodyRequest {
+        QString accountId;
+        SyncCancellationToken cancellation;
+    };
+
     void completeAccountSync(const MailAccount &account, const MailSyncBatch &batch);
+    void completeBodyFetch(const QString &messageId,
+                           const MailAccount &account,
+                           const MailFullBodyResult &result,
+                           const SyncCancellationToken &cancellation);
     void setStatus(const QString &status);
 
     MailStore *m_store = nullptr;
@@ -58,6 +69,7 @@ private:
     QThreadPool m_workerPool;
     QSet<QString> m_activeAccounts;
     QHash<QString, SyncCancellationToken> m_cancellationTokens;
+    QHash<QString, ActiveBodyRequest> m_activeBodyRequests;
     QHash<QString, CachedAccessToken> m_gmailAccessTokens;
     QStringList m_errors;
     QString m_status = QStringLiteral("Waiting for mail sync");

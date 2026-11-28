@@ -2,6 +2,7 @@
 
 #include <QAbstractListModel>
 #include <QVariantMap>
+#include <QSet>
 #include <QVector>
 
 class MailStore;
@@ -49,6 +50,10 @@ public:
     Q_INVOKABLE void setSearchText(const QString &text);
     Q_INVOKABLE void selectMessage(const QString &id);
     Q_INVOKABLE void openMessage(const QString &id);
+    Q_INVOKABLE void retryFullBody(const QString &id);
+    void completeFullBodyFetch(const QString &messageId,
+                               const QString &plainText,
+                               const QString &error);
     Q_INVOKABLE void toggleStar(const QString &id);
     Q_INVOKABLE void sendMessage(const QString &to, const QString &subject, const QString &body);
     Q_INVOKABLE void reload();
@@ -60,6 +65,9 @@ signals:
     void unreadCountChanged();
     void visibleCountChanged();
     void storageError(const QString &message);
+    void fullBodyRequested(const QString &messageId,
+                           const QString &accountId,
+                           const QString &remoteId);
 
 private:
     struct Message {
@@ -78,6 +86,10 @@ private:
         QString accountId;
         QString remoteId;
         QString receivedAt;
+        QString fullBody{};
+        bool fullBodyLoaded = false;
+        bool bodyLoading = false;
+        QString bodyError{};
     };
 
     bool matches(const Message &message) const;
@@ -85,6 +97,7 @@ private:
     int indexForId(const QString &id) const;
     QVariantMap toVariantMap(const Message &message) const;
     Message fromVariantMap(const QVariantMap &message) const;
+    void requestFullBody(const QString &id);
     bool persistMessage(int index);
 
     MailStore *m_store = nullptr;
@@ -94,4 +107,5 @@ private:
     QString m_searchText;
     QString m_selectedId;
     QString m_initializationError;
+    QSet<QString> m_fullBodySupportedAccounts;
 };

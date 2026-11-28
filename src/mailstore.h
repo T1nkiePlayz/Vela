@@ -25,6 +25,11 @@ public:
     bool loadMessages(QList<QVariantMap> *messages, QString *error = nullptr) const;
     bool saveMessages(const QList<QVariantMap> &messages, QString *error = nullptr);
     bool saveMessage(const QVariantMap &message, int sortOrder, QString *error = nullptr);
+    bool saveFullBody(const QString &messageId,
+                      const QString &accountId,
+                      const QString &remoteId,
+                      const QString &fullBody,
+                      QString *error = nullptr);
     bool loadAccounts(QList<MailAccount> *accounts, QString *error = nullptr) const;
     bool saveAccount(const MailAccount &account, QString *error = nullptr);
     bool removeAccount(const QString &accountId, QString *error = nullptr);

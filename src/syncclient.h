@@ -22,6 +22,14 @@ struct MailSyncBatch {
     bool succeeded = false;
 };
 
+struct MailFullBodyResult {
+    QString plainText;
+    QString error;
+    QString accessToken;
+    QDateTime accessTokenExpiresAt;
+    bool succeeded = false;
+};
+
 struct GmailSyncEndpoints {
     QUrl tokenUrl{QStringLiteral("https://oauth2.googleapis.com/token")};
     QUrl apiBaseUrl{QStringLiteral("https://gmail.googleapis.com/gmail/v1")};
@@ -42,6 +50,12 @@ public:
                        const QString &cachedAccessToken = {},
                        const QDateTime &cachedAccessTokenExpiresAt = {},
                        SyncCancellationToken cancellation = {}) const;
+    MailFullBodyResult fetchPlainTextBody(const MailAccount &account,
+                                          const QString &refreshToken,
+                                          const QString &remoteId,
+                                          const QString &cachedAccessToken = {},
+                                          const QDateTime &cachedAccessTokenExpiresAt = {},
+                                          SyncCancellationToken cancellation = {}) const;
 
 private:
     GmailSyncEndpoints m_endpoints;

@@ -23,6 +23,9 @@ ApplicationWindow {
     readonly property color hoverSurface: darkMode ? "#313244" : (appearanceMode === "system" ? systemPalette.alternateBase : "#fafafd")
 
     readonly property var selected: mailbox.selectedMessage
+    readonly property string selectedBody: selected.fullBodyLoaded
+                                           ? selected.fullBody
+                                           : (selected.body || "")
 
     width: 1440
     height: 920
@@ -760,20 +763,45 @@ ApplicationWindow {
                             Item { Layout.preferredHeight: 29 }
 
                             Text {
-                                text: selected.body || ""
+                                text: selectedBody
                                 color: secondaryText
                                 font.pixelSize: 13
                                 lineHeight: 1.55
                                 wrapMode: Text.Wrap
+                                textFormat: Text.PlainText
                                 Layout.fillWidth: true
                             }
 
                             Text {
                                 visible: Boolean(selected.accountId)
-                                text: "Preview only · full message retrieval is not connected yet."
+                                         && !selected.fullBodyLoaded
+                                         && !selected.bodyError
+                                text: selected.bodyLoading
+                                      ? "Loading full message…"
+                                      : "Showing a message preview."
                                 color: muted
                                 font.pixelSize: 10
                                 Layout.topMargin: 12
+                            }
+
+                            RowLayout {
+                                visible: Boolean(selected.bodyError)
+                                Layout.fillWidth: true
+                                Layout.topMargin: 12
+
+                                Text {
+                                    text: selected.bodyError || ""
+                                    color: "#e78284"
+                                    font.pixelSize: 10
+                                    wrapMode: Text.Wrap
+                                    Layout.fillWidth: true
+                                }
+
+                                Button {
+                                    visible: Boolean(selected.fullBodySupported)
+                                    text: "Retry"
+                                    onClicked: mailbox.retryFullBody(selected.messageId)
+                                }
                             }
 
                             Item { Layout.fillHeight: true }
@@ -815,7 +843,7 @@ ApplicationWindow {
                                     }
                                     onClicked: {
                                         composeSubject.text = selected.subject ? "Fwd: " + selected.subject : ""
-                                        composeBody.text = "\n\n---------- Forwarded message ----------\n" + (selected.body || "")
+                                        composeBody.text = "\n\n---------- Forwarded message ----------\n" + selectedBody
                                         composeDialog.open()
                                     }
                                 }
