@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a reproducible problem in Vela
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include real message bodies, mailbox addresses, credentials,
+        tokens, local secrets, or unredacted logs or screenshots. Use synthetic
+        data and redact diagnostic output.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the problem briefly.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: List the steps using synthetic accounts and messages.
+      placeholder: |
+        1. Open Vela
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Related provider
+      options:
+        - Not applicable
+        - Gmail
+        - PurelyMail
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Vela version or commit
+      description: Use the version or commit identifier, not private account data.
+    validations:
+      required: false
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics
+      description: Include only the minimum useful output after removing secrets and personal data.
+    validations:
+      required: false

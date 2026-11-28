@@ -1,17 +1,80 @@
 # Vela
 
-Vela is a Linux desktop email client in development, built with Qt 6, C++ and
-Qt Quick. The initial prototype focuses on a keyboard-friendly inbox, message
-reader, search, starring and composing.
+**A thoughtful email client for Linux desktops.**
 
-## Build
+Vela is an early-stage desktop email prototype built with C++, Qt 6 and Qt
+Quick. The interface and account flows are taking shape; provider sync is
+available, but several everyday email features are not finished yet.
 
-Supported toolchain: CMake 3.21 or newer, Qt 6.8 up to (but not including) Qt 7,
-and a C++20 compiler (GCC 11+ or Clang 14+). Install Qt Core, Gui, NetworkAuth, Quick, Quick Controls 2 and Sql development
-packages, plus libsecret; Qt Test is also needed when building tests. On
-Arch/CachyOS these are provided by `base-devel`, `cmake`, `libsecret`,
-`qt6-base` and `qt6-declarative`. The initial project build was verified with
-Qt 6.12.1, GCC 16.2.1 and CMake 4.5.1.
+> [!WARNING]
+> Vela is not ready to be relied on as your primary email client. Review the
+> current limitations and privacy notes below before connecting an account.
+
+## At a glance
+
+| | |
+| --- | --- |
+| **Platform** | Linux desktop |
+| **Stack** | C++20 · Qt 6 · Qt Quick · SQLite |
+| **Project status** | Early development |
+| **License** | MIT |
+
+## What works today
+
+- Browse and search the local mailbox. Read and starred state is stored
+  locally between launches; provider-side read/star changes are not synced.
+- Connect Gmail through browser-based OAuth with PKCE. Vela verifies the
+  returned account identity, stores refresh credentials in the desktop Secret
+  Service keyring and refreshes access tokens.
+- Sync new and recent Gmail Inbox messages: the first sync fetches the latest
+  50 messages, then Gmail history processes message additions and label
+  additions. Provider-side removals, label changes and read/star edits are
+  not yet fully mirrored.
+- Connect PurelyMail over IMAP/TLS at
+  `imaps://imap.purelymail.com:993/INBOX` and reconcile messages incrementally
+  using IMAP `UIDVALIDITY` and UIDs.
+- Reconcile provider mail about once a minute, with batches limited to 50
+  messages per provider and network work bounded to 45 seconds per account.
+- Cache headers and small previews/snippets locally. PurelyMail fetches a
+  512-byte body-text range to form previews; full message bodies are not
+  downloaded.
+- Add PurelyMail sender identities and choose a default sender.
+- Compose a message into the local Sent view. **SMTP delivery is not
+  implemented**, so composing does not send mail.
+- Switch between the system appearance, light theme and Catppuccin Mocha.
+
+The first launch includes synthetic demo messages. Adding an account removes
+those demo previews. Removing an account clears its sync cursor and
+Vela-stored keyring credentials, but preserves cached messages.
+
+## Known limitations
+
+- Sending mail through SMTP
+- IMAP IDLE or other push-based updates
+- Background/tray lifecycle and desktop notifications
+- Cache retention controls and a user-facing cache purge
+
+These features are not currently available; do not assume that a missing
+feature is handled in the background. The local SQLite cache is also not
+encrypted; this is a current limitation, not a stated roadmap item.
+
+## Screenshots
+
+Screenshots are forthcoming once the interface is finalized. No screenshots
+are included yet.
+
+## Build and run
+
+### Requirements
+
+- Linux with a working Qt platform plugin (Wayland or X11)
+- CMake 3.21 or newer and a C++20 compiler
+- Qt 6.8 or newer, before Qt 7, with Core, Gui, NetworkAuth, Quick,
+  Quick Controls 2, Sql and Test development components
+- `pkg-config`, `libsecret-1` development files and libcurl 7.85 or newer
+
+Qt Test is needed for the test target. The repository's CMake configuration
+uses the `debug` and `release` presets.
 
 ```sh
 cmake --preset release
@@ -20,58 +83,43 @@ ctest --preset release
 ./out/build/release/vela
 ```
 
-The window requires a working Qt platform plugin (Wayland or X11).
+For a debug build, replace `release` with `debug`. You can also install the
+configured project with CMake; set `CMAKE_INSTALL_PREFIX` during configuration
+to the prefix appropriate for your system. The desktop launcher path is fixed
+at configure time.
 
-## Install
+## Local data and privacy
 
-For a per-user install on Arch/CachyOS, configure the install prefix before
-building so the desktop launcher points to the installed binary:
+Vela uses the XDG base directories (or their standard defaults):
 
-```sh
-cmake -S . -B out/install -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_INSTALL_PREFIX="$HOME/.local" -DBUILD_TESTING=OFF
-cmake --build out/install
-cmake --install out/install
-```
+| Purpose | Location |
+| --- | --- |
+| Configuration | `${XDG_CONFIG_HOME:-$HOME/.config}/vela` |
+| Mail database and durable app data | `${XDG_DATA_HOME:-$HOME/.local/share}/vela` |
+| Cache | `${XDG_CACHE_HOME:-$HOME/.cache}/vela` |
 
-This installs `~/.local/bin/vela`, a desktop entry and an hicolor SVG icon.
-Launch it from the desktop menu or run `vela` if `~/.local/bin` is on `PATH`.
-To remove the installed files, run `cmake --build out/install --target uninstall`.
-The uninstall target removes only paths recorded by CMake's install manifest;
-it does not touch Vela's XDG data directories.
+The SQLite database currently stores cached message metadata and previews,
+account metadata, sync cursors and local-only read/star state. It is not
+encrypted.
+Provider credentials, including Gmail refresh tokens, are stored in the
+desktop Secret Service keyring and not in SQLite. Gmail's OAuth flow currently
+requests Gmail modify access even though message bodies are not downloaded.
+Connecting Gmail also requires a desktop OAuth client ID and an available
+Secret Service implementation.
 
-Vela keeps its configuration, durable data and regenerable cache under the
-XDG-resolved `~/.config/vela`, `~/.local/share/vela` and `~/.cache/vela`
-directories. Package upgrades and uninstalls leave those per-user directories
-alone.
+Sync is limited to the configured Inbox; Vela does not send composed messages
+to a provider, and provider-side removals or read/star edits are not fully
+mirrored. Removing an account preserves its cached messages. There is no
+retention or purge control yet, so review the local data locations above
+before connecting a real mailbox.
 
-## Current functionality
+## Contributing and security
 
-The app seeds a local SQLite mail cache with sample messages on first launch.
-Read/star state and locally composed Sent items survive restarts. Account
-metadata and multiple PurelyMail sender identities are also stored locally.
-Gmail can be authorized with a desktop OAuth client using browser-based PKCE;
-Vela verifies the Google-reported verified email address matches the account
-before saving a refresh token. Refresh tokens are kept in the desktop Secret
-Service keyring and never in SQLite. The non-secret Gmail OAuth client ID is
-persisted with the account so future token refresh can reuse it. Gmail and
-PurelyMail message synchronization, server-side sending,
-PurelyMail IMAP/SMTP credentials, background sync, tray lifecycle and desktop
-notifications are not connected yet. The sample messages are not real account
-mail, and the cache currently has no retention/purge UI or encryption.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and pull request
+guidance, and [SECURITY.md](SECURITY.md) for responsible security reporting.
+Please use synthetic or fully redacted data in all public reports.
 
-Account credentials are not needed to build or explore Vela. Gmail
-authorization requires a Google OAuth desktop client ID and an available
-Secret Service implementation (for example GNOME Keyring or KDE Wallet).
-Refresh tokens are stored in client-specific Secret Service entries, with the
-active client/token pairing committed locally only after authorization succeeds;
-canceled attempts leave the prior pairing unchanged.
-Removing an account removes its local settings and any Vela-stored credentials
-(including a Gmail refresh token, if present), but never deletes server mail.
-There is currently no synchronized account cache;
-when that exists, account removal will preserve cached messages until the user
-separately purges them through cache management.
+## License
 
-The interface follows the active system palette by default. Use the appearance
-control in the top bar to switch to a light palette or the optional Catppuccin
-Mocha palette.
+Vela is distributed under the [MIT License](LICENSE), a straightforward
+permissive license suited to this early-stage public project.
