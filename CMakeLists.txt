@@ -55,6 +55,8 @@ qt_add_executable(veladaemon
     src/credentialvault.h
     src/mailstore.cpp
     src/mailstore.h
+    src/imapconnection.cpp
+    src/imapconnection.h
     src/syncclient.cpp
     src/syncclient.h
     src/syncmanager.cpp
@@ -113,6 +115,8 @@ if(BUILD_TESTING)
         src/mailstore.h
         src/mailmodel.cpp
         src/mailmodel.h
+        src/imapconnection.cpp
+        src/imapconnection.h
         src/syncclient.cpp
         src/syncclient.h
         src/syncmanager.cpp
@@ -122,6 +126,7 @@ if(BUILD_TESTING)
     target_link_libraries(tst_mailmodel PRIVATE
         Qt6::Core
         Qt6::Gui
+        Qt6::Network
         Qt6::NetworkAuth
         Qt6::Sql
         Qt6::Test

@@ -395,35 +395,29 @@ private:
             const QByteArray uidNext = QByteArray::number(m_uidNext);
             socket->write("* 3 EXISTS\r\n* OK [UIDVALIDITY 321] valid\r\n* OK [UIDNEXT "
                           + uidNext + "] next\r\n" + tag + " OK selected\r\n");
-        } else if (command == "UID" && arguments.toUpper().startsWith("SEARCH")) {
-            const QByteArray range = arguments.split(' ').last();
-            const QList<QByteArray> bounds = range.split(':');
+        } else if (command == "UID" && arguments.toUpper().startsWith("FETCH")) {
+            const QList<QByteArray> bounds = arguments.split(' ').value(1).split(':');
             const quint64 start = bounds.value(0).toULongLong();
             const quint64 end = bounds.value(1).toULongLong();
-            QStringList resultUids;
-            for (const quint64 uid : {100, 101, 104, 106}) {
-                if (uid >= start && uid <= end) {
-                    resultUids.append(QString::number(uid));
+            QByteArray out;
+            int index = 0;
+            for (const quint64 uidValue : {100, 101, 104, 106}) {
+                ++index;
+                if (uidValue < start || uidValue > end) {
+                    continue;
                 }
+                const QByteArray uid = QByteArray::number(uidValue);
+                const QByteArray header = "From: Fixture Sender <sender@example.test>\r\n"
+                    "Subject: IMAP fixture " + uid + "\r\n"
+                    "Date: Thu, 09 Oct 2025 08:53:20 +0000\r\n\r\n";
+                const QByteArray body = "Fixture body preview " + uid;
+                out += "* " + QByteArray::number(index) + " FETCH (UID " + uid + " FLAGS (\\Seen) "
+                       "BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {"
+                       + QByteArray::number(header.size()) + "}\r\n" + header
+                       + " BODY[TEXT]<0> {" + QByteArray::number(body.size()) + "}\r\n" + body
+                       + ")\r\n";
             }
-            const QByteArray results = resultUids.join(u' ').toUtf8();
-            socket->write("* SEARCH " + results + "\r\n" + tag + " OK search completed\r\n");
-        } else if (command == "UID" && arguments.toUpper().startsWith("FETCH")) {
-            const QByteArray uid = arguments.split(' ').value(1);
-            const QByteArray header = "From: Fixture Sender <sender@example.test>\r\n"
-                "Subject: IMAP fixture " + uid + "\r\n"
-                "Date: Thu, 09 Oct 2025 08:53:20 +0000\r\n\r\n";
-            const QByteArray body = "Fixture body preview " + uid;
-            if (arguments.toUpper().contains("HEADER.FIELDS")) {
-                socket->write("* 1 FETCH (UID " + uid + " FLAGS (\\Seen) "
-                              "BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {"
-                              + QByteArray::number(header.size()) + "}\r\n" + header
-                              + ")\r\n" + tag + " OK fetch completed\r\n");
-            } else {
-                socket->write("* 1 FETCH (UID " + uid + " BODY[TEXT]<0> {"
-                              + QByteArray::number(body.size()) + "}\r\n" + body
-                              + ")\r\n" + tag + " OK fetch completed\r\n");
-            }
+            socket->write(out + tag + " OK fetch completed\r\n");
         } else if (command == "LOGOUT") {
             socket->write("* BYE\r\n" + tag + " OK logout\r\n");
         } else {
@@ -1115,7 +1109,7 @@ private slots:
         QCOMPARE(nextBatch.messages.first().value(QStringLiteral("remoteId")).toString(),
                  QStringLiteral("106"));
         QCOMPARE(nextBatch.state.cursor, QStringLiteral("107"));
-        QVERIFY(server.commands().join(QByteArrayLiteral("\n")).contains("UID SEARCH UID 106:107"));
+        QVERIFY(server.commands().join(QByteArrayLiteral("\n")).contains("UID FETCH 106:155"));
 
         PurelyMailSyncEndpoints insecure;
         insecure.imapUrl = QUrl(QStringLiteral("imap://imap.purelymail.com:143/INBOX"));
