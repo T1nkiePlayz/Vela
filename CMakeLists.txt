@@ -1,0 +1,74 @@
+cmake_minimum_required(VERSION 3.21)
+
+project(Vela VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+set(CMAKE_AUTOUIC ON)
+
+include(CTest)
+
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2)
+if(BUILD_TESTING)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
+endif()
+
+qt_standard_project_setup(REQUIRES 6.8)
+qt_policy(SET QTP0001 NEW)
+qt_policy(SET QTP0004 NEW)
+include(GNUInstallDirs)
+
+qt_add_executable(vela
+    src/main.cpp
+    src/app_paths.cpp
+    src/app_paths.h
+    src/mailmodel.cpp
+    src/mailmodel.h
+)
+
+qt_add_qml_module(vela
+    URI Vela
+    VERSION 1.0
+    QML_FILES
+        qml/Main.qml
+)
+
+target_link_libraries(vela PRIVATE
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Quick
+    Qt6::QuickControls2
+)
+target_compile_definitions(vela PRIVATE VELA_VERSION="${PROJECT_VERSION}")
+
+target_compile_options(vela PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>
+)
+
+if(BUILD_TESTING)
+    qt_add_executable(tst_mailmodel
+        tests/tst_mailmodel.cpp
+        src/app_paths.cpp
+        src/app_paths.h
+        src/mailmodel.cpp
+        src/mailmodel.h
+    )
+    target_include_directories(tst_mailmodel PRIVATE src)
+    target_link_libraries(tst_mailmodel PRIVATE Qt6::Core Qt6::Test)
+    add_test(NAME mailmodel COMMAND tst_mailmodel)
+endif()
+
+configure_file(assets/vela.desktop.in "${CMAKE_CURRENT_BINARY_DIR}/vela.desktop" @ONLY)
+
+install(TARGETS vela RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/vela.desktop"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+install(FILES assets/vela.svg
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+
+configure_file(cmake/cmake_uninstall.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/cmake_uninstall.cmake" @ONLY)
+add_custom_target(uninstall
+    COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_BINARY_DIR}/cmake_uninstall.cmake")

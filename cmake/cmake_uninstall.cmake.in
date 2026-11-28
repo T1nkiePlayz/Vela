@@ -1,0 +1,12 @@
+set(install_manifest "@CMAKE_BINARY_DIR@/install_manifest.txt")
+
+if(NOT EXISTS "${install_manifest}")
+    message(FATAL_ERROR "No install manifest found; nothing to uninstall.")
+endif()
+
+file(STRINGS "${install_manifest}" installed_files)
+foreach(installed_file IN LISTS installed_files)
+    if(EXISTS "${installed_file}" OR IS_SYMLINK "${installed_file}")
+        file(REMOVE "${installed_file}")
+    endif()
+endforeach()

@@ -1,0 +1,85 @@
+#pragma once
+
+#include <QAbstractListModel>
+#include <QVariantMap>
+#include <QVector>
+
+class MailModel final : public QAbstractListModel
+{
+    Q_OBJECT
+    Q_PROPERTY(QString folder READ folder NOTIFY folderChanged)
+    Q_PROPERTY(QString searchText READ searchText NOTIFY searchTextChanged)
+    Q_PROPERTY(QVariantMap selectedMessage READ selectedMessage NOTIFY selectedMessageChanged)
+    Q_PROPERTY(int unreadCount READ unreadCount NOTIFY unreadCountChanged)
+    Q_PROPERTY(int visibleCount READ rowCount NOTIFY visibleCountChanged)
+
+public:
+    enum Role {
+        IdRole = Qt::UserRole + 1,
+        FromRole,
+        AddressRole,
+        InitialsRole,
+        SubjectRole,
+        PreviewRole,
+        BodyRole,
+        TimeRole,
+        UnreadRole,
+        StarredRole,
+        AvatarColorRole,
+        FolderRole
+    };
+    Q_ENUM(Role)
+
+    explicit MailModel(QObject *parent = nullptr);
+
+    int rowCount(const QModelIndex &parent = {}) const override;
+    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    QString folder() const;
+    QString searchText() const;
+    QVariantMap selectedMessage() const;
+    int unreadCount() const;
+    Q_INVOKABLE int unreadForFolder(const QString &folder) const;
+
+    Q_INVOKABLE void setFolder(const QString &folder);
+    Q_INVOKABLE void setSearchText(const QString &text);
+    Q_INVOKABLE void selectMessage(const QString &id);
+    Q_INVOKABLE void openMessage(const QString &id);
+    Q_INVOKABLE void toggleStar(const QString &id);
+    Q_INVOKABLE void sendMessage(const QString &to, const QString &subject, const QString &body);
+
+signals:
+    void folderChanged();
+    void searchTextChanged();
+    void selectedMessageChanged();
+    void unreadCountChanged();
+    void visibleCountChanged();
+
+private:
+    struct Message {
+        QString id;
+        QString from;
+        QString address;
+        QString initials;
+        QString subject;
+        QString preview;
+        QString body;
+        QString time;
+        QString folder;
+        QString avatarColor;
+        bool unread = false;
+        bool starred = false;
+    };
+
+    bool matches(const Message &message) const;
+    void rebuildVisibleRows();
+    int indexForId(const QString &id) const;
+    QVariantMap toVariantMap(const Message &message) const;
+
+    QVector<Message> m_messages;
+    QVector<int> m_visibleRows;
+    QString m_folder = QStringLiteral("inbox");
+    QString m_searchText;
+    QString m_selectedId;
+};

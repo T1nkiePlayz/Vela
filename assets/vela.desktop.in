@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Vela
+GenericName=Email Client
+Comment=Thoughtful email for Linux desktops
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/vela
+Icon=vela
+Terminal=false
+StartupNotify=true
+StartupWMClass=vela
+Categories=Network;Email;
+Keywords=Email;Mail;Inbox;

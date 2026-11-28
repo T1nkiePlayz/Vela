@@ -1,0 +1,916 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Window
+
+ApplicationWindow {
+    id: window
+
+    property string appearanceMode: "system"
+    readonly property bool darkMode: appearanceMode === "mocha"
+                                           || (appearanceMode === "system"
+                                               && systemPalette.window.hslLightness < 0.5)
+    readonly property color ink: darkMode ? "#cdd6f4" : (appearanceMode === "system" ? systemPalette.text : "#20212a")
+    readonly property color secondaryText: darkMode ? "#bac2de" : "#42424d"
+    readonly property color muted: darkMode ? "#a6adc8" : (appearanceMode === "system" ? systemPalette.mid : "#858591")
+    readonly property color line: darkMode ? "#45475a" : (appearanceMode === "system" ? systemPalette.midlight : "#ececf1")
+    readonly property color accent: darkMode ? "#cba6f7" : "#7057d9"
+    readonly property color accentSoft: darkMode ? "#313244" : "#f0edff"
+    readonly property color surface: darkMode ? "#1e1e2e" : (appearanceMode === "system" ? systemPalette.window : "#ffffff")
+    readonly property color sidebarSurface: darkMode ? "#181825" : (appearanceMode === "system" ? systemPalette.base : "#fafafd")
+    readonly property color inputSurface: darkMode ? "#313244" : (appearanceMode === "system" ? systemPalette.alternateBase : "#f6f6f9")
+    readonly property color hoverSurface: darkMode ? "#313244" : (appearanceMode === "system" ? systemPalette.alternateBase : "#fafafd")
+
+    readonly property var selected: mailbox.selectedMessage
+
+    width: 1440
+    height: 920
+    minimumWidth: 1020
+    minimumHeight: 680
+    visible: true
+    title: "Vela"
+    color: surface
+    font.family: "Adwaita Sans"
+    font.pixelSize: 13
+
+    SystemPalette {
+        id: systemPalette
+        colorGroup: SystemPalette.Active
+    }
+
+    function folderTitle(folder) {
+        switch (folder) {
+        case "inbox": return "Inbox"
+        case "starred": return "Starred"
+        case "sent": return "Sent"
+        case "drafts": return "Drafts"
+        case "all": return "All mail"
+        default: return "Inbox"
+        }
+    }
+
+    Shortcut {
+        sequence: "Ctrl+N"
+        onActivated: composeDialog.open()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+K"
+        onActivated: searchField.forceActiveFocus()
+    }
+
+    RowLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        Rectangle {
+            Layout.preferredWidth: 238
+            Layout.fillHeight: true
+            color: sidebarSurface
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 20
+                anchors.rightMargin: 16
+                spacing: 0
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 76
+                    spacing: 11
+
+                    Rectangle {
+                        width: 34
+                        height: 34
+                        radius: 11
+                        color: accent
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "v"
+                            color: "white"
+                            font.pixelSize: 22
+                            font.weight: Font.DemiBold
+                        }
+                    }
+
+                    Text {
+                        text: "vela"
+                        color: ink
+                        font.pixelSize: 22
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: -0.8
+                    }
+
+                    Item { Layout.fillWidth: true }
+                }
+
+                Button {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 44
+                    text: "  ＋    Compose"
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                    palette.buttonText: "white"
+                    background: Rectangle {
+                        radius: 12
+                        color: parent.down ? (darkMode ? "#b4befe" : "#6047c8") : accent
+                    }
+                    onClicked: composeDialog.open()
+                }
+
+                Item { Layout.preferredHeight: 25 }
+
+                Text {
+                    Layout.leftMargin: 10
+                    text: "MAIL"
+                    color: muted
+                    font.pixelSize: 10
+                    font.weight: Font.Bold
+                    font.letterSpacing: 1.5
+                }
+
+                Item { Layout.preferredHeight: 9 }
+
+                Repeater {
+                    model: [
+                        { key: "inbox", label: "Inbox", icon: "▣" },
+                        { key: "starred", label: "Starred", icon: "☆" },
+                        { key: "sent", label: "Sent", icon: "↗" },
+                        { key: "drafts", label: "Drafts", icon: "▤" },
+                        { key: "all", label: "All mail", icon: "▱" }
+                    ]
+
+                    delegate: ItemDelegate {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 40
+                        highlighted: mailbox.folder === modelData.key
+                        leftPadding: 11
+                        rightPadding: 11
+
+                        background: Rectangle {
+                            radius: 10
+                            color: parent.highlighted ? accentSoft : (parent.hovered ? hoverSurface : "transparent")
+                        }
+
+                        contentItem: RowLayout {
+                            spacing: 12
+
+                            Text {
+                                text: modelData.icon
+                                color: highlighted ? accent : muted
+                                font.pixelSize: 16
+                                Layout.preferredWidth: 19
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+
+                            Text {
+                                text: modelData.label
+                                color: highlighted ? accent : secondaryText
+                                font.pixelSize: 13
+                                font.weight: highlighted ? Font.DemiBold : Font.Normal
+                                Layout.fillWidth: true
+                            }
+
+                            Text {
+                                visible: mailbox.unreadForFolder(modelData.key) > 0
+                                text: mailbox.unreadForFolder(modelData.key)
+                                color: highlighted ? accent : muted
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                            }
+                        }
+
+                        onClicked: mailbox.setFolder(modelData.key)
+                    }
+                }
+
+                Item { Layout.preferredHeight: 28 }
+
+                Text {
+                    Layout.leftMargin: 10
+                    text: "ACCOUNTS"
+                    color: muted
+                    font.pixelSize: 10
+                    font.weight: Font.Bold
+                    font.letterSpacing: 1.5
+                }
+
+                Item { Layout.preferredHeight: 11 }
+
+                Repeater {
+                    model: [
+                        { initials: "P", name: "Gmail · Personal", address: "personal@example.test", tint: "#edb990" },
+                        { initials: "W", name: "Gmail · Work", address: "work@example.test", tint: "#8a9dd0" },
+                        { initials: "S", name: "PurelyMail · Studio", address: "support@example.test", tint: "#8bb7a5" }
+                    ]
+
+                    delegate: RowLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 47
+                        spacing: 10
+
+                        Rectangle {
+                            width: 30
+                            height: 30
+                            radius: 10
+                            color: modelData.tint
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData.initials
+                                color: "white"
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text {
+                                text: modelData.name
+                                color: secondaryText
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                            }
+                            Text {
+                                text: modelData.address
+                                color: muted
+                                font.pixelSize: 10
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                        }
+
+                        Rectangle {
+                            width: 7
+                            height: 7
+                            radius: 4
+                            color: muted
+                        }
+                    }
+                }
+
+                Item { Layout.fillHeight: true }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 86
+                    Layout.bottomMargin: 14
+                    radius: 13
+                    color: darkMode ? "#313244" : "#f1effb"
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 12
+                        spacing: 5
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 7
+                            Rectangle {
+                                width: 7
+                                height: 7
+                                radius: 4
+                                color: "#9b87ed"
+                            }
+                            Text {
+                                text: "Preview mode"
+                                color: darkMode ? "#cba6f7" : "#53458f"
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                        Text {
+                            text: "Sample messages only. Connect an account in a future build."
+                            color: muted
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            color: surface
+
+            ColumnLayout {
+                anchors.fill: parent
+                spacing: 0
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 72
+                    color: surface
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 25
+                        anchors.rightMargin: 25
+                        spacing: 14
+
+                        Rectangle {
+                            Layout.preferredWidth: 310
+                            Layout.preferredHeight: 38
+                            radius: 11
+                            color: inputSurface
+                            border.width: searchField.activeFocus ? 1 : 0
+                            border.color: darkMode ? "#585b70" : "#cfc6f4"
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 10
+                                spacing: 8
+                                Text { text: "⌕"; color: muted; font.pixelSize: 19 }
+                                TextField {
+                                    id: searchField
+                                    placeholderText: "Search messages"
+                                    background: null
+                                    color: ink
+                                    placeholderTextColor: muted
+                                    font.pixelSize: 12
+                                    Layout.fillWidth: true
+                                    onTextChanged: mailbox.setSearchText(text)
+                                }
+                                Text {
+                                    text: "Ctrl K"
+                                    color: muted
+                                    font.pixelSize: 10
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Text {
+                            text: "Preview data"
+                            color: muted
+                            font.pixelSize: 11
+                        }
+
+                        ToolButton {
+                            text: "◐"
+                            font.pixelSize: 16
+                            palette.buttonText: muted
+                            Accessible.name: "Appearance"
+                            ToolTip.visible: hovered
+                            ToolTip.text: "Appearance"
+                            onClicked: appearanceMenu.open()
+
+                            Menu {
+                                id: appearanceMenu
+                                MenuItem {
+                                    text: "Use system theme"
+                                    checkable: true
+                                    checked: appearanceMode === "system"
+                                    onTriggered: appearanceMode = "system"
+                                }
+                                MenuItem {
+                                    text: "Light"
+                                    checkable: true
+                                    checked: appearanceMode === "light"
+                                    onTriggered: appearanceMode = "light"
+                                }
+                                MenuItem {
+                                    text: "Catppuccin Mocha"
+                                    checkable: true
+                                    checked: appearanceMode === "mocha"
+                                    onTriggered: appearanceMode = "mocha"
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 31
+                            height: 31
+                            radius: 11
+                            color: "#e7d0bc"
+                            Text {
+                                anchors.centerIn: parent
+                                text: "A"
+                                color: "#805f48"
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: line
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 0
+
+                    Rectangle {
+                        Layout.preferredWidth: 380
+                        Layout.fillHeight: true
+                        color: surface
+
+                        ColumnLayout {
+                            anchors.fill: parent
+                            spacing: 0
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 82
+                                Layout.leftMargin: 23
+                                Layout.rightMargin: 22
+                                spacing: 8
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    Text {
+                                        text: folderTitle(mailbox.folder)
+                                        color: ink
+                                        font.pixelSize: 21
+                                        font.weight: Font.DemiBold
+                                        font.letterSpacing: -0.5
+                                    }
+                                    Text {
+                                        text: mailbox.visibleCount + (mailbox.visibleCount === 1 ? " message" : " messages")
+                                        color: muted
+                                        font.pixelSize: 11
+                                    }
+                                }
+
+                                Button {
+                                    text: "⋯"
+                                    flat: true
+                                    font.pixelSize: 20
+                                    implicitWidth: 34
+                                    implicitHeight: 34
+                                    palette.buttonText: muted
+                                }
+                            }
+
+                            Rectangle { Layout.fillWidth: true; height: 1; color: line }
+
+                            ListView {
+                                id: messageList
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                model: mailbox
+                                spacing: 2
+                                boundsBehavior: Flickable.StopAtBounds
+
+                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                delegate: ItemDelegate {
+                                    id: messageDelegate
+                                    required property string messageId
+                                    required property string sender
+                                    required property string address
+                                    required property string initials
+                                    required property string subject
+                                    required property string preview
+                                    required property string time
+                                    required property string avatarColor
+                                    required property bool unread
+                                    required property bool starred
+
+                                    width: messageList.width
+                                    height: 103
+                                    leftPadding: 22
+                                    rightPadding: 18
+                                    highlighted: selected.messageId === messageId
+
+                                    background: Rectangle {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 10
+                                        anchors.topMargin: 2
+                                        anchors.bottomMargin: 2
+                                        radius: 11
+                                        color: messageDelegate.highlighted ? accentSoft : (messageDelegate.hovered ? hoverSurface : "transparent")
+                                    }
+
+                                    contentItem: RowLayout {
+                                        spacing: 11
+
+                                        Rectangle {
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.topMargin: 8
+                                            width: 36
+                                            height: 36
+                                            radius: 13
+                                            color: avatarColor
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: initials
+                                                color: "white"
+                                                font.pixelSize: 11
+                                                font.weight: Font.DemiBold
+                                            }
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.topMargin: 7
+                                            spacing: 5
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 5
+                                                Text {
+                                                    text: sender
+                                                    color: unread ? ink : secondaryText
+                                                    font.pixelSize: 12
+                                                    font.weight: unread ? Font.DemiBold : Font.Medium
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+                                                Text {
+                                                    text: time
+                                                    color: muted
+                                                    font.pixelSize: 10
+                                                }
+                                            }
+
+                                            Text {
+                                                text: subject
+                                                color: unread ? ink : secondaryText
+                                                font.pixelSize: 11
+                                                font.weight: unread ? Font.DemiBold : Font.Medium
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+
+                                            Text {
+                                                text: preview
+                                                color: muted
+                                                font.pixelSize: 10
+                                                lineHeight: 1.3
+                                                wrapMode: Text.Wrap
+                                                maximumLineCount: 2
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+                                        }
+
+                                        Button {
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.topMargin: 1
+                                            implicitWidth: 24
+                                            implicitHeight: 24
+                                            padding: 0
+                                            flat: true
+                                            text: starred ? "★" : "☆"
+                                            font.pixelSize: 15
+                                            palette.buttonText: starred ? (darkMode ? "#f9e2af" : "#d7a646") : muted
+                                            onClicked: mailbox.toggleStar(messageId)
+                                        }
+                                    }
+
+                                    onClicked: mailbox.openMessage(messageId)
+                                }
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    visible: messageList.count === 0
+                                    text: searchField.text.length > 0 ? "No messages match your search" : "Nothing here yet"
+                                    color: muted
+                                    font.pixelSize: 12
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.right: parent.right
+                            width: 1
+                            height: parent.height
+                            color: line
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        color: surface
+
+                        ColumnLayout {
+                            visible: selected.messageId !== undefined
+                            anchors.fill: parent
+                            anchors.leftMargin: 34
+                            anchors.rightMargin: 34
+                            spacing: 0
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 66
+                                spacing: 7
+
+                                Text {
+                                    text: "INBOX"
+                                    color: accent
+                                    font.pixelSize: 10
+                                    font.weight: Font.Bold
+                                    font.letterSpacing: 1
+                                }
+                                Text { text: "·"; color: muted }
+                                Text {
+                                    text: "Today"
+                                    color: muted
+                                    font.pixelSize: 11
+                                }
+                                Item { Layout.fillWidth: true }
+                                ToolButton {
+                                    text: "↶"
+                                    font.pixelSize: 19
+                                    palette.buttonText: muted
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "Reply"
+                                }
+                                ToolButton {
+                                    text: "⋯"
+                                    font.pixelSize: 19
+                                    palette.buttonText: muted
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "More actions"
+                                }
+                            }
+
+                            Rectangle { Layout.fillWidth: true; height: 1; color: line }
+                            Item { Layout.preferredHeight: 29 }
+
+                            Text {
+                                text: selected.subject || ""
+                                color: ink
+                                font.pixelSize: 25
+                                font.weight: Font.DemiBold
+                                font.letterSpacing: -0.6
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
+                            }
+
+                            Item { Layout.preferredHeight: 22 }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+
+                                Rectangle {
+                                    width: 42
+                                    height: 42
+                                    radius: 15
+                                    color: selected.avatarColor || accent
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: selected.initials || ""
+                                        color: "white"
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    Text {
+                                        text: selected.sender || ""
+                                        color: ink
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Text {
+                                        text: selected.address ? "to me  ·  " + selected.address : "Draft"
+                                        color: muted
+                                        font.pixelSize: 10
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                }
+
+                                Text {
+                                    text: selected.time || ""
+                                    color: muted
+                                    font.pixelSize: 10
+                                }
+
+                                ToolButton {
+                                    text: selected.starred ? "★" : "☆"
+                                    font.pixelSize: 17
+                                    palette.buttonText: selected.starred ? (darkMode ? "#f9e2af" : "#d7a646") : muted
+                                    onClicked: mailbox.toggleStar(selected.messageId)
+                                }
+                            }
+
+                            Item { Layout.preferredHeight: 29 }
+
+                            Text {
+                                text: selected.body || ""
+                                color: secondaryText
+                                font.pixelSize: 13
+                                lineHeight: 1.55
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
+                            }
+
+                            Item { Layout.fillHeight: true }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.bottomMargin: 25
+                                spacing: 9
+
+                                Button {
+                                    text: "↶    Reply"
+                                    implicitHeight: 38
+                                    leftPadding: 16
+                                    rightPadding: 16
+                                    palette.buttonText: secondaryText
+                                    background: Rectangle {
+                                        radius: 10
+                                        color: parent.hovered ? hoverSurface : surface
+                                        border.width: 1
+                                        border.color: line
+                                    }
+                                    onClicked: {
+                                        composeTo.text = selected.address || ""
+                                        composeSubject.text = selected.subject ? "Re: " + selected.subject : ""
+                                        composeDialog.open()
+                                    }
+                                }
+                                Button {
+                                    text: "Forward"
+                                    implicitHeight: 38
+                                    leftPadding: 15
+                                    rightPadding: 15
+                                    palette.buttonText: secondaryText
+                                    background: Rectangle {
+                                        radius: 10
+                                        color: parent.hovered ? hoverSurface : surface
+                                        border.width: 1
+                                        border.color: line
+                                    }
+                                    onClicked: {
+                                        composeSubject.text = selected.subject ? "Fwd: " + selected.subject : ""
+                                        composeBody.text = "\n\n---------- Forwarded message ----------\n" + (selected.body || "")
+                                        composeDialog.open()
+                                    }
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            visible: selected.messageId === undefined
+                            anchors.centerIn: parent
+                            spacing: 10
+                            Text {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: "✦"
+                                color: "#d8d1f6"
+                                font.pixelSize: 34
+                            }
+                            Text {
+                                text: "A little room to breathe"
+                                color: "#777783"
+                                font.pixelSize: 13
+                            }
+                            Text {
+                                text: "Choose a message to read"
+                                color: "#a2a2ad"
+                                font.pixelSize: 11
+                                Layout.alignment: Qt.AlignHCenter
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: composeDialog
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(570, window.width - 40)
+        padding: 0
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        background: Rectangle {
+            radius: 17
+            color: surface
+            border.width: 1
+            border.color: line
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 0
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 55
+                Layout.leftMargin: 22
+                Layout.rightMargin: 14
+                Text {
+                    text: "New message"
+                    color: ink
+                    font.pixelSize: 15
+                    font.weight: Font.DemiBold
+                    Layout.fillWidth: true
+                }
+                ToolButton {
+                    text: "×"
+                    font.pixelSize: 18
+                    palette.buttonText: muted
+                    onClicked: composeDialog.close()
+                }
+            }
+
+            Rectangle { Layout.fillWidth: true; height: 1; color: line }
+
+            TextField {
+                id: composeTo
+                Layout.fillWidth: true
+                Layout.leftMargin: 22
+                Layout.rightMargin: 22
+                Layout.preferredHeight: 43
+                placeholderText: "To"
+                background: null
+                color: ink
+                font.pixelSize: 12
+                inputMethodHints: Qt.ImhEmailCharactersOnly
+            }
+            Rectangle { Layout.fillWidth: true; height: 1; color: line }
+
+            TextField {
+                id: composeSubject
+                Layout.fillWidth: true
+                Layout.leftMargin: 22
+                Layout.rightMargin: 22
+                Layout.preferredHeight: 43
+                placeholderText: "Subject"
+                background: null
+                color: ink
+                font.pixelSize: 12
+            }
+            Rectangle { Layout.fillWidth: true; height: 1; color: line }
+
+            TextArea {
+                id: composeBody
+                Layout.fillWidth: true
+                Layout.preferredHeight: 230
+                Layout.leftMargin: 16
+                Layout.rightMargin: 16
+                Layout.topMargin: 10
+                Layout.bottomMargin: 4
+                placeholderText: "Write something thoughtful…"
+                background: null
+                color: ink
+                font.pixelSize: 12
+                wrapMode: TextEdit.Wrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 62
+                Layout.leftMargin: 20
+                Layout.rightMargin: 20
+                Text {
+                    text: "From  personal@example.test"
+                    color: muted
+                    font.pixelSize: 10
+                    Layout.fillWidth: true
+                }
+                Button {
+                    text: "Send  ↗"
+                    enabled: composeTo.text.trim().length > 0
+                             && composeSubject.text.trim().length > 0
+                             && composeBody.text.trim().length > 0
+                    implicitHeight: 36
+                    leftPadding: 17
+                    rightPadding: 17
+                    palette.buttonText: "white"
+                    background: Rectangle {
+                        radius: 10
+                        color: parent.enabled ? (parent.down ? (darkMode ? "#b4befe" : "#6047c8") : accent) : (darkMode ? "#45475a" : "#c8c3dc")
+                    }
+                    onClicked: {
+                        mailbox.sendMessage(composeTo.text, composeSubject.text, composeBody.text)
+                        composeDialog.close()
+                        composeTo.clear()
+                        composeSubject.clear()
+                        composeBody.clear()
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,383 @@
+#include "mailmodel.h"
+
+#include <QDateTime>
+#include <QSet>
+
+MailModel::MailModel(QObject *parent)
+    : QAbstractListModel(parent)
+{
+    m_messages = {
+        {
+            QStringLiteral("maya-launch"),
+            QStringLiteral("Maya Chen"),
+            QStringLiteral("maya@example.test"),
+            QStringLiteral("MC"),
+            QStringLiteral("A first look at the new workspace"),
+            QStringLiteral("I put together a few directions for the dashboard. Would love your eyes on them."),
+            QStringLiteral("Hi there,\n\nI put together a few directions for the dashboard and added them to the shared file. The warm, quieter palette is feeling right to me, but I also kept one brighter option in the mix.\n\nWould love your eyes on them before our check-in tomorrow. No rush tonight.\n\nTalk soon,\nMaya"),
+            QStringLiteral("9:41 AM"),
+            QStringLiteral("inbox"),
+            QStringLiteral("#8b79e8"),
+            true,
+            true
+        },
+        {
+            QStringLiteral("daniel-notes"),
+            QStringLiteral("Daniel Kim"),
+            QStringLiteral("daniel@example.test"),
+            QStringLiteral("DK"),
+            QStringLiteral("Notes from yesterday's pairing"),
+            QStringLiteral("Captured the edge cases we talked through, plus one small follow-up for the sync flow."),
+            QStringLiteral("Hi!\n\nThanks again for the pairing session yesterday. I wrote up the edge cases we covered, and added a small follow-up about keeping the sync status visible when the window is tucked away.\n\nI think we're in good shape. Let me know if I missed anything.\n\nDaniel"),
+            QStringLiteral("9:18 AM"),
+            QStringLiteral("inbox"),
+            QStringLiteral("#e2a36f"),
+            true,
+            false
+        },
+        {
+            QStringLiteral("weekend-plan"),
+            QStringLiteral("Nora Patel"),
+            QStringLiteral("nora@example.test"),
+            QStringLiteral("NP"),
+            QStringLiteral("Saturday, if the weather holds"),
+            QStringLiteral("I found a trail that looks manageable and has a very convincing coffee stop at the end."),
+            QStringLiteral("Hi there,\n\nI found a trail that looks manageable and has a very convincing coffee stop at the end. Forecast is looking good so far.\n\nWant to meet at the station around 9:30? I can bring snacks if you're sorting out the playlist.\n\nNora"),
+            QStringLiteral("8:52 AM"),
+            QStringLiteral("inbox"),
+            QStringLiteral("#6fae99"),
+            true,
+            false
+        },
+        {
+            QStringLiteral("studio-receipt"),
+            QStringLiteral("Studio North"),
+            QStringLiteral("receipts@example.test"),
+            QStringLiteral("SN"),
+            QStringLiteral("Your receipt for Studio North"),
+            QStringLiteral("Payment received. Your monthly plan renews on December 28."),
+            QStringLiteral("Thanks for supporting independent work.\n\nYour monthly Studio plan has been paid. Your next renewal is December 28.\n\nView your receipt in your account whenever you need it."),
+            QStringLiteral("Yesterday"),
+            QStringLiteral("inbox"),
+            QStringLiteral("#d77d89"),
+            false,
+            false
+        },
+        {
+            QStringLiteral("release-checklist"),
+            QStringLiteral("Leo Martinez"),
+            QStringLiteral("leo@example.test"),
+            QStringLiteral("LM"),
+            QStringLiteral("Re: the tiny details"),
+            QStringLiteral("The keyboard shortcuts are in. I added a note about the focus ring so we don't lose it in dark mode."),
+            QStringLiteral("This is looking lovely.\n\nThe keyboard shortcuts are in. I added a note about keeping the focus ring visible against the darker surfaces, especially when navigating the message list without a mouse.\n\nThanks for catching those tiny details.\n\nLeo"),
+            QStringLiteral("Yesterday"),
+            QStringLiteral("inbox"),
+            QStringLiteral("#5b91b6"),
+            false,
+            true
+        },
+        {
+            QStringLiteral("flight-update"),
+            QStringLiteral("Alaska Airlines"),
+            QStringLiteral("trips@example.test"),
+            QStringLiteral("AA"),
+            QStringLiteral("Your trip is coming up"),
+            QStringLiteral("A little reminder: your flight to Seattle is in three days."),
+            QStringLiteral("Your trip is coming up.\n\nYour boarding pass is ready. Have a great trip."),
+            QStringLiteral("Tue"),
+            QStringLiteral("inbox"),
+            QStringLiteral("#7294b9"),
+            false,
+            false
+        },
+        {
+            QStringLiteral("sent-thanks"),
+            QStringLiteral("You"),
+            QStringLiteral("you@example.test"),
+            QStringLiteral("AS"),
+            QStringLiteral("Thanks for the thoughtful notes"),
+            QStringLiteral("This is exactly the kind of detail I was hoping to catch before the next pass."),
+            QStringLiteral("Hi Maya,\n\nThanks for the thoughtful notes. This is exactly the kind of detail I was hoping to catch before the next pass.\n\nI’ll take a closer look this afternoon.\n\nYou"),
+            QStringLiteral("Mon"),
+            QStringLiteral("sent"),
+            QStringLiteral("#8b79e8"),
+            false,
+            false
+        },
+        {
+            QStringLiteral("draft-weekly"),
+            QStringLiteral("You"),
+            QStringLiteral(""),
+            QStringLiteral("AS"),
+            QStringLiteral("A few things for next week"),
+            QStringLiteral("A quiet draft, ready when you are."),
+            QStringLiteral("A few things for next week…"),
+            QStringLiteral("Draft"),
+            QStringLiteral("drafts"),
+            QStringLiteral("#8b79e8"),
+            false,
+            false
+        }
+    };
+
+    m_selectedId = QStringLiteral("maya-launch");
+    rebuildVisibleRows();
+}
+
+int MailModel::rowCount(const QModelIndex &parent) const
+{
+    return parent.isValid() ? 0 : m_visibleRows.size();
+}
+
+QVariant MailModel::data(const QModelIndex &index, int role) const
+{
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_visibleRows.size()) {
+        return {};
+    }
+
+    const Message &message = m_messages.at(m_visibleRows.at(index.row()));
+    switch (role) {
+    case IdRole: return message.id;
+    case FromRole: return message.from;
+    case AddressRole: return message.address;
+    case InitialsRole: return message.initials;
+    case SubjectRole: return message.subject;
+    case PreviewRole: return message.preview;
+    case BodyRole: return message.body;
+    case TimeRole: return message.time;
+    case UnreadRole: return message.unread;
+    case StarredRole: return message.starred;
+    case AvatarColorRole: return message.avatarColor;
+    case FolderRole: return message.folder;
+    default: return {};
+    }
+}
+
+QHash<int, QByteArray> MailModel::roleNames() const
+{
+    return {
+        {IdRole, "messageId"},
+        {FromRole, "sender"},
+        {AddressRole, "address"},
+        {InitialsRole, "initials"},
+        {SubjectRole, "subject"},
+        {PreviewRole, "preview"},
+        {BodyRole, "body"},
+        {TimeRole, "time"},
+        {UnreadRole, "unread"},
+        {StarredRole, "starred"},
+        {AvatarColorRole, "avatarColor"},
+        {FolderRole, "messageFolder"}
+    };
+}
+
+QString MailModel::folder() const
+{
+    return m_folder;
+}
+
+QString MailModel::searchText() const
+{
+    return m_searchText;
+}
+
+QVariantMap MailModel::selectedMessage() const
+{
+    const int index = indexForId(m_selectedId);
+    return index < 0 ? QVariantMap{} : toVariantMap(m_messages.at(index));
+}
+
+int MailModel::unreadCount() const
+{
+    return unreadForFolder(QStringLiteral("inbox"));
+}
+
+int MailModel::unreadForFolder(const QString &folderName) const
+{
+    return static_cast<int>(std::count_if(m_messages.cbegin(), m_messages.cend(),
+        [&folderName](const Message &message) {
+            const bool inFolder = folderName == QStringLiteral("all")
+                ? message.folder == QStringLiteral("inbox")
+                : folderName == QStringLiteral("starred")
+                    ? message.starred && message.folder != QStringLiteral("drafts")
+                    : message.folder == folderName;
+            return inFolder && message.unread;
+        }));
+}
+
+void MailModel::setFolder(const QString &folderName)
+{
+    static const QSet<QString> folders{
+        QStringLiteral("inbox"),
+        QStringLiteral("starred"),
+        QStringLiteral("sent"),
+        QStringLiteral("drafts"),
+        QStringLiteral("all")
+    };
+    if (!folders.contains(folderName) || folderName == m_folder) {
+        return;
+    }
+
+    m_folder = folderName;
+    rebuildVisibleRows();
+    emit folderChanged();
+}
+
+void MailModel::setSearchText(const QString &text)
+{
+    if (m_searchText == text) {
+        return;
+    }
+
+    m_searchText = text;
+    rebuildVisibleRows();
+    emit searchTextChanged();
+}
+
+void MailModel::openMessage(const QString &id)
+{
+    const int index = indexForId(id);
+    if (index < 0) {
+        return;
+    }
+
+    Message &message = m_messages[index];
+    if (message.unread) {
+        message.unread = false;
+        const int visibleIndex = m_visibleRows.indexOf(index);
+        if (visibleIndex >= 0) {
+            emit dataChanged(this->index(visibleIndex), this->index(visibleIndex), {UnreadRole});
+        }
+        emit unreadCountChanged();
+    }
+    selectMessage(id);
+}
+
+void MailModel::selectMessage(const QString &id)
+{
+    if (indexForId(id) < 0 || m_selectedId == id) {
+        return;
+    }
+
+    m_selectedId = id;
+    emit selectedMessageChanged();
+}
+
+void MailModel::toggleStar(const QString &id)
+{
+    const int index = indexForId(id);
+    if (index < 0) {
+        return;
+    }
+
+    m_messages[index].starred = !m_messages.at(index).starred;
+    const int visibleIndex = m_visibleRows.indexOf(index);
+    if (visibleIndex >= 0) {
+        emit dataChanged(this->index(visibleIndex), this->index(visibleIndex), {StarredRole});
+    }
+    if (m_folder == QStringLiteral("starred")) {
+        rebuildVisibleRows();
+    }
+    if (m_selectedId == id) {
+        emit selectedMessageChanged();
+    }
+    emit unreadCountChanged();
+}
+
+void MailModel::sendMessage(const QString &to, const QString &subject, const QString &body)
+{
+    const QString trimmedTo = to.trimmed();
+    const QString trimmedSubject = subject.trimmed();
+    const QString trimmedBody = body.trimmed();
+    if (trimmedTo.isEmpty() || trimmedSubject.isEmpty() || trimmedBody.isEmpty()) {
+        return;
+    }
+
+    const QString id = QStringLiteral("local-sent-%1").arg(QDateTime::currentMSecsSinceEpoch());
+    const QString preview = trimmedBody.left(120).simplified();
+    m_messages.prepend({
+        id,
+        QStringLiteral("You"),
+        QStringLiteral("you@example.test"),
+        QStringLiteral("AS"),
+        trimmedSubject,
+        preview,
+        trimmedBody,
+        QStringLiteral("Just now"),
+        QStringLiteral("sent"),
+        QStringLiteral("#8b79e8"),
+        false,
+        false
+    });
+    m_selectedId = id;
+    rebuildVisibleRows();
+    emit selectedMessageChanged();
+    emit unreadCountChanged();
+}
+
+bool MailModel::matches(const Message &message) const
+{
+    bool inFolder = false;
+    if (m_folder == QStringLiteral("all") || m_folder == QStringLiteral("inbox")) {
+        inFolder = message.folder == QStringLiteral("inbox");
+    } else if (m_folder == QStringLiteral("starred")) {
+        inFolder = message.starred && message.folder != QStringLiteral("drafts");
+    } else {
+        inFolder = message.folder == m_folder;
+    }
+    if (!inFolder) {
+        return false;
+    }
+
+    const QString query = m_searchText.trimmed();
+    if (query.isEmpty()) {
+        return true;
+    }
+
+    const QString haystack = QStringList{
+        message.from, message.address, message.subject, message.preview, message.body
+    }.join(u' ');
+    return haystack.contains(query, Qt::CaseInsensitive);
+}
+
+void MailModel::rebuildVisibleRows()
+{
+    beginResetModel();
+    m_visibleRows.clear();
+    for (int i = 0; i < m_messages.size(); ++i) {
+        if (matches(m_messages.at(i))) {
+            m_visibleRows.append(i);
+        }
+    }
+    endResetModel();
+    emit visibleCountChanged();
+}
+
+int MailModel::indexForId(const QString &id) const
+{
+    for (int i = 0; i < m_messages.size(); ++i) {
+        if (m_messages.at(i).id == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+QVariantMap MailModel::toVariantMap(const Message &message) const
+{
+    return {
+        {QStringLiteral("messageId"), message.id},
+        {QStringLiteral("sender"), message.from},
+        {QStringLiteral("address"), message.address},
+        {QStringLiteral("initials"), message.initials},
+        {QStringLiteral("subject"), message.subject},
+        {QStringLiteral("preview"), message.preview},
+        {QStringLiteral("body"), message.body},
+        {QStringLiteral("time"), message.time},
+        {QStringLiteral("unread"), message.unread},
+        {QStringLiteral("starred"), message.starred},
+        {QStringLiteral("avatarColor"), message.avatarColor},
+        {QStringLiteral("messageFolder"), message.folder}
+    };
+}
