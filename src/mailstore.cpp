@@ -481,6 +481,106 @@ bool MailStore::removeAccount(const QString &accountId, QString *error)
     return true;
 }
 
+bool MailStore::enqueueOutbox(const QVariantMap &item, QString *error)
+{
+    if (!m_database.isOpen()) {
+        return accountError(error, QStringLiteral("The mail database is not open."));
+    }
+    const QString now = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "INSERT INTO outbox (id, account_id, message_id, recipients, envelope_from, subject, rfc822, "
+        "state, created_at, updated_at) VALUES (:id, :account, :mid, :rcpt, :from, :subject, :raw, "
+        "'queued', :now, :now)"));
+    query.bindValue(QStringLiteral(":id"), item.value(QStringLiteral("id")));
+    query.bindValue(QStringLiteral(":account"), item.value(QStringLiteral("accountId")));
+    query.bindValue(QStringLiteral(":mid"), item.value(QStringLiteral("messageId")));
+    query.bindValue(QStringLiteral(":rcpt"), item.value(QStringLiteral("recipients")).toStringList().join(u'\n'));
+    query.bindValue(QStringLiteral(":from"), item.value(QStringLiteral("envelopeFrom")));
+    query.bindValue(QStringLiteral(":subject"), item.value(QStringLiteral("subject")));
+    query.bindValue(QStringLiteral(":raw"), item.value(QStringLiteral("rfc822")).toByteArray());
+    query.bindValue(QStringLiteral(":now"), now);
+    if (!query.exec()) {
+        assignError(error, QStringLiteral("Cannot queue the outgoing message"), query.lastError());
+        return false;
+    }
+    return true;
+}
+
+bool MailStore::loadOutbox(const QString &id, QVariantMap *item, QString *error) const
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "SELECT account_id, message_id, recipients, envelope_from, subject, rfc822, state, attempts "
+        "FROM outbox WHERE id = :id"));
+    query.bindValue(QStringLiteral(":id"), id);
+    if (!query.exec()) {
+        assignError(error, QStringLiteral("Cannot read the outbox"), query.lastError());
+        return false;
+    }
+    if (!query.next()) {
+        return accountError(error, QStringLiteral("The outgoing message no longer exists."));
+    }
+    *item = {
+        {QStringLiteral("id"), id},
+        {QStringLiteral("accountId"), query.value(0)},
+        {QStringLiteral("messageId"), query.value(1)},
+        {QStringLiteral("recipients"), query.value(2).toString().split(u'\n', Qt::SkipEmptyParts)},
+        {QStringLiteral("envelopeFrom"), query.value(3)},
+        {QStringLiteral("subject"), query.value(4)},
+        {QStringLiteral("rfc822"), query.value(5)},
+        {QStringLiteral("state"), query.value(6)},
+        {QStringLiteral("attempts"), query.value(7)}
+    };
+    return true;
+}
+
+QStringList MailStore::outboxIdsInState(const QString &state) const
+{
+    QStringList ids;
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("SELECT id FROM outbox WHERE state = :s ORDER BY created_at"));
+    query.bindValue(QStringLiteral(":s"), state);
+    if (query.exec()) {
+        while (query.next()) {
+            ids << query.value(0).toString();
+        }
+    }
+    return ids;
+}
+
+bool MailStore::setOutboxState(const QString &id, const QString &state, const QString &errorText,
+                               const QString &remoteId, bool countAttempt, QString *error)
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "UPDATE outbox SET state = :s, error = :e, remote_id = CASE WHEN :r = '' THEN remote_id ELSE :r END, "
+        "attempts = attempts + :a, updated_at = :now WHERE id = :id"));
+    query.bindValue(QStringLiteral(":s"), state);
+    query.bindValue(QStringLiteral(":e"), errorText);
+    query.bindValue(QStringLiteral(":r"), remoteId);
+    query.bindValue(QStringLiteral(":a"), countAttempt ? 1 : 0);
+    query.bindValue(QStringLiteral(":now"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    query.bindValue(QStringLiteral(":id"), id);
+    if (!query.exec()) {
+        assignError(error, QStringLiteral("Cannot update the outbox"), query.lastError());
+        return false;
+    }
+    return true;
+}
+
+bool MailStore::recoverInterruptedSends(QString *error)
+{
+    QSqlQuery query(m_database);
+    if (!query.exec(QStringLiteral(
+            "UPDATE outbox SET state='uncertain', error='Vela stopped while this message was being sent; "
+            "it may or may not have been delivered. Check your Sent folder.' WHERE state='sending'"))) {
+        assignError(error, QStringLiteral("Cannot recover interrupted sends"), query.lastError());
+        return false;
+    }
+    return true;
+}
+
 bool MailStore::loadSyncState(const QString &accountId, MailSyncState *state, QString *error) const
 {
     if (!m_database.isOpen() || !state || accountId.trimmed().isEmpty()) {
@@ -628,7 +728,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 6) {
+    if (version > 7) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -822,6 +922,37 @@ bool MailStore::initializeSchema(QString *error)
         if (!m_database.commit()) {
             assignError(error, QStringLiteral("Cannot commit full-message cache migration"),
                         m_database.lastError());
+            m_database.rollback();
+            return false;
+        }
+    }
+    if (version < 7) {
+        if (!m_database.transaction()) {
+            assignError(error, QStringLiteral("Cannot start outbox migration"), m_database.lastError());
+            return false;
+        }
+        QSqlQuery schema(m_database);
+        const QStringList statements{
+            QStringLiteral(
+                "CREATE TABLE outbox ("
+                "id TEXT PRIMARY KEY NOT NULL, account_id TEXT NOT NULL, "
+                "message_id TEXT NOT NULL, recipients TEXT NOT NULL, envelope_from TEXT NOT NULL, "
+                "subject TEXT NOT NULL, rfc822 BLOB NOT NULL, "
+                "state TEXT NOT NULL CHECK(state IN ('queued','sending','sent','failed','uncertain')), "
+                "error TEXT NOT NULL DEFAULT '', remote_id TEXT NOT NULL DEFAULT '', "
+                "attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"),
+            QStringLiteral("CREATE INDEX outbox_state ON outbox(state)"),
+            QStringLiteral("PRAGMA user_version=7")
+        };
+        for (const QString &statement : statements) {
+            if (!schema.exec(statement)) {
+                assignError(error, QStringLiteral("Cannot migrate outbox"), schema.lastError());
+                m_database.rollback();
+                return false;
+            }
+        }
+        if (!m_database.commit()) {
+            assignError(error, QStringLiteral("Cannot commit outbox migration"), m_database.lastError());
             m_database.rollback();
             return false;
         }

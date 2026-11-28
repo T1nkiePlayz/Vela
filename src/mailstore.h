@@ -5,6 +5,7 @@
 #include <QList>
 #include <QSqlDatabase>
 #include <QString>
+#include <QStringList>
 #include <QVariantMap>
 
 struct MailSyncState {
@@ -38,6 +39,13 @@ public:
                         const QList<QVariantMap> &messages,
                         const MailSyncState &state,
                         QString *error = nullptr);
+    bool enqueueOutbox(const QVariantMap &item, QString *error = nullptr);
+    bool loadOutbox(const QString &id, QVariantMap *item, QString *error = nullptr) const;
+    QStringList outboxIdsInState(const QString &state) const;
+    bool setOutboxState(const QString &id, const QString &state, const QString &errorText,
+                        const QString &remoteId = {}, bool countAttempt = false,
+                        QString *error = nullptr);
+    bool recoverInterruptedSends(QString *error = nullptr);
     bool removePreviewMessages(QString *error = nullptr);
 
 private:

@@ -25,10 +25,16 @@ public:
     void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
     void cancelAccountSync(const QString &accountId) override;
     void pruneAccountTokens();
+    // Recipient fields accept comma/semicolon separated addresses. The daemon
+    // validates, queues durably and sends; progress arrives via mailSendStateChanged.
+    Q_INVOKABLE void sendMail(const QString &accountId, const QString &from, const QString &to,
+                              const QString &cc, const QString &bcc, const QString &subject,
+                              const QString &body);
 
 signals:
     void statusChanged();
     void messagesUpdated();
+    void mailSendStateChanged(const QString &id, const QString &state, const QString &error);
     void fullBodyFetched(const QString &messageId, const QString &plainText, const QString &error);
 
 private:

@@ -9,6 +9,7 @@
 #include <QSet>
 #include <QStringList>
 #include <QThreadPool>
+#include <QVariantMap>
 #include <QTimer>
 
 class CredentialVault;
@@ -37,10 +38,15 @@ public:
     void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
     void cancelAccountSync(const QString &accountId) override;
     void pruneAccountTokens();
+    // Validates, builds the MIME message, queues it durably and starts sending.
+    // Returns the outbox id, or an empty string with *error set.
+    QString sendMessage(const QVariantMap &draft, QString *error);
+    void retryQueuedSends();
 
 signals:
     void statusChanged();
     void messagesUpdated();
+    void sendStateChanged(const QString &outboxId, const QString &state, const QString &error);
     void fullBodyFetched(const QString &messageId, const QString &plainText, const QString &error);
 
 private:
@@ -60,6 +66,8 @@ private:
                            const MailAccount &account,
                            const MailFullBodyResult &result,
                            const SyncCancellationToken &cancellation);
+    void startSend(const QString &outboxId);
+    void completeSend(const QString &outboxId, const MailSendResult &result, const MailAccount &account);
     void setStatus(const QString &status);
 
     MailStore *m_store = nullptr;
@@ -69,6 +77,7 @@ private:
     QTimer m_timer;
     QThreadPool m_workerPool;
     QSet<QString> m_activeAccounts;
+    QSet<QString> m_activeSends;
     QHash<QString, SyncCancellationToken> m_cancellationTokens;
     QHash<QString, ActiveBodyRequest> m_activeBodyRequests;
     QHash<QString, CachedAccessToken> m_gmailAccessTokens;

@@ -2,10 +2,12 @@
 
 #include "credentialvault.h"
 #include "mailstore.h"
+#include "mimebuilder.h"
 
 #include <QMetaObject>
 #include <QPointer>
 #include <QRunnable>
+#include <QUuid>
 #include <QDateTime>
 
 #include <algorithm>
@@ -34,6 +36,9 @@ SyncManager::SyncManager(MailStore *store,
     , m_purelyMailEndpoints(std::move(purelyMailEndpoints))
 {
     m_workerPool.setMaxThreadCount(3);
+    if (m_store) {
+        m_store->recoverInterruptedSends();
+    }
     m_timer.setInterval(ReconciliationIntervalMs);
     connect(&m_timer, &QTimer::timeout, this, &SyncManager::syncNow);
     m_timer.start();
@@ -160,6 +165,190 @@ void SyncManager::fetchFullBody(const QString &messageId,
         }));
 }
 
+QString SyncManager::sendMessage(const QVariantMap &draft, QString *error)
+{
+    auto fail = [error](const QString &message) {
+        if (error) {
+            *error = message;
+        }
+        return QString{};
+    };
+    if (!m_store || !m_credentialVault) {
+        return fail(QStringLiteral("Mail storage or the desktop keyring is unavailable."));
+    }
+    QList<MailAccount> accounts;
+    QString loadError;
+    if (!m_store->loadAccounts(&accounts, &loadError)) {
+        return fail(loadError);
+    }
+    const QString accountId = draft.value(QStringLiteral("accountId")).toString();
+    const auto it = std::find_if(accounts.cbegin(), accounts.cend(),
+                                 [&](const MailAccount &a) { return a.id == accountId && a.enabled; });
+    if (it == accounts.cend()) {
+        return fail(QStringLiteral("The sending account is not available."));
+    }
+    OutgoingMessage message;
+    message.fromAddress = draft.value(QStringLiteral("from")).toString().trimmed();
+    if (message.fromAddress.isEmpty()) {
+        message.fromAddress = it->defaultFrom.isEmpty() ? it->email : it->defaultFrom;
+    }
+    if (message.fromAddress.compare(it->email, Qt::CaseInsensitive) != 0
+        && !it->fromIdentities.contains(message.fromAddress, Qt::CaseInsensitive)) {
+        return fail(QStringLiteral("That sender address is not configured for this account."));
+    }
+    message.fromName = draft.value(QStringLiteral("fromName")).toString().isEmpty()
+        ? it->displayName : draft.value(QStringLiteral("fromName")).toString();
+    message.to = draft.value(QStringLiteral("to")).toStringList();
+    message.cc = draft.value(QStringLiteral("cc")).toStringList();
+    message.bcc = draft.value(QStringLiteral("bcc")).toStringList();
+    message.subject = draft.value(QStringLiteral("subject")).toString();
+    message.plainText = draft.value(QStringLiteral("body")).toString();
+    message.html = draft.value(QStringLiteral("html")).toString();
+    message.inReplyTo = draft.value(QStringLiteral("inReplyTo")).toString();
+    message.references = draft.value(QStringLiteral("references")).toString();
+    QString messageId;
+    QString buildError;
+    const QByteArray rfc822 = MimeBuilder::build(message, &buildError, &messageId);
+    if (rfc822.isEmpty()) {
+        return fail(buildError);
+    }
+    if (rfc822.size() > 20 * 1024 * 1024) {
+        return fail(QStringLiteral("The message is too large to send."));
+    }
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QString storeError;
+    if (!m_store->enqueueOutbox({{QStringLiteral("id"), id},
+                                 {QStringLiteral("accountId"), accountId},
+                                 {QStringLiteral("messageId"), messageId},
+                                 {QStringLiteral("recipients"), MimeBuilder::envelopeRecipients(message)},
+                                 {QStringLiteral("envelopeFrom"), message.fromAddress},
+                                 {QStringLiteral("subject"), message.subject},
+                                 {QStringLiteral("rfc822"), rfc822}},
+                                &storeError)) {
+        return fail(storeError);
+    }
+    emit sendStateChanged(id, QStringLiteral("queued"), {});
+    startSend(id);
+    return id;
+}
+
+void SyncManager::retryQueuedSends()
+{
+    if (!m_store) {
+        return;
+    }
+    for (const QString &id : m_store->outboxIdsInState(QStringLiteral("queued"))) {
+        startSend(id);
+    }
+}
+
+void SyncManager::startSend(const QString &outboxId)
+{
+    if (m_activeSends.contains(outboxId) || !m_store || !m_credentialVault) {
+        return;
+    }
+    QVariantMap item;
+    if (!m_store->loadOutbox(outboxId, &item) || item.value(QStringLiteral("state")).toString() != QLatin1String("queued")) {
+        return;
+    }
+    QList<MailAccount> accounts;
+    m_store->loadAccounts(&accounts);
+    const QString accountId = item.value(QStringLiteral("accountId")).toString();
+    const auto it = std::find_if(accounts.cbegin(), accounts.cend(),
+                                 [&](const MailAccount &a) { return a.id == accountId && a.enabled; });
+    if (it == accounts.cend()) {
+        m_store->setOutboxState(outboxId, QStringLiteral("failed"),
+                                QStringLiteral("The sending account was removed."));
+        emit sendStateChanged(outboxId, QStringLiteral("failed"), QStringLiteral("The sending account was removed."));
+        return;
+    }
+    const MailAccount account = *it;
+    if (item.value(QStringLiteral("attempts")).toInt() >= 6) {
+        const QString text = QStringLiteral("Gave up after repeated temporary failures.");
+        m_store->setOutboxState(outboxId, QStringLiteral("failed"), text);
+        emit sendStateChanged(outboxId, QStringLiteral("failed"), text);
+        return;
+    }
+    m_activeSends.insert(outboxId);
+    m_store->setOutboxState(outboxId, QStringLiteral("sending"), {}, {}, true);
+    emit sendStateChanged(outboxId, QStringLiteral("sending"), {});
+
+    const SyncCancellationToken cancellation = std::make_shared<std::atomic_bool>(false);
+    const CachedAccessToken cachedToken = m_gmailAccessTokens.value(accountId);
+    CredentialVault *vault = m_credentialVault;
+    QPointer<SyncManager> self(this);
+    const GmailSyncEndpoints gmail = m_gmailEndpoints;
+    const PurelyMailSyncEndpoints purely = m_purelyMailEndpoints;
+    const QByteArray rfc822 = item.value(QStringLiteral("rfc822")).toByteArray();
+    const QStringList recipients = item.value(QStringLiteral("recipients")).toStringList();
+    const QString envelopeFrom = item.value(QStringLiteral("envelopeFrom")).toString();
+    m_workerPool.start(QRunnable::create(
+        [self, vault, account, outboxId, rfc822, recipients, envelopeFrom, cachedToken, gmail, purely,
+         cancellation]() {
+            MailSendResult result;
+            result.outcome = SmtpResult::Outcome::Temporary;
+            QString secret;
+            bool found = false;
+            QString credentialError;
+            const bool isGmail = account.provider == MailProvider::Gmail;
+            const QString kind = isGmail ? gmailCredentialKind(account)
+                                         : CredentialVault::purelyMailPasswordKind();
+            if (!vault->load(account.id, kind, &secret, &found, &credentialError) || !found
+                || secret.isEmpty()) {
+                result.outcome = SmtpResult::Outcome::Rejected;
+                result.error = credentialError.isEmpty()
+                    ? QStringLiteral("The account credential is not available in the desktop keyring.")
+                    : QStringLiteral("Cannot read the account credential: %1").arg(credentialError);
+            } else if (isGmail) {
+                const bool cacheMatches = cachedToken.clientId
+                    == (account.oauthCredentialClientId.isEmpty()
+                            ? account.oauthClientId : account.oauthCredentialClientId);
+                result = GmailSyncClient(gmail).send(
+                    account, secret, rfc822, cacheMatches ? cachedToken.value : QString{},
+                    cacheMatches ? cachedToken.expiresAt : QDateTime{}, cancellation);
+            } else {
+                SmtpEndpoint endpoint;
+                endpoint.url = purely.smtpUrl;
+                const SmtpResult smtp = SmtpClient(endpoint).send(
+                    account.email, secret, envelopeFrom, recipients, rfc822, cancellation);
+                result.outcome = smtp.outcome;
+                result.error = smtp.error;
+            }
+            secret.clear();
+            if (!self) {
+                return;
+            }
+            QMetaObject::invokeMethod(self, [self, outboxId, result, account]() {
+                if (self) {
+                    self->completeSend(outboxId, result, account);
+                }
+            }, Qt::QueuedConnection);
+        }));
+}
+
+void SyncManager::completeSend(const QString &outboxId, const MailSendResult &result,
+                               const MailAccount &account)
+{
+    using Outcome = SmtpResult::Outcome;
+    m_activeSends.remove(outboxId);
+    if (!result.accessToken.isEmpty() && account.provider == MailProvider::Gmail) {
+        m_gmailAccessTokens.insert(account.id, CachedAccessToken{
+            account.oauthCredentialClientId.isEmpty() ? account.oauthClientId : account.oauthCredentialClientId,
+            result.accessToken, result.accessTokenExpiresAt});
+    }
+    QString state;
+    switch (result.outcome) {
+    case Outcome::Sent: state = QStringLiteral("sent"); break;
+    case Outcome::Rejected: state = QStringLiteral("failed"); break;
+    case Outcome::Uncertain: state = QStringLiteral("uncertain"); break;
+    case Outcome::Temporary: state = QStringLiteral("queued"); break;
+    }
+    if (m_store) {
+        m_store->setOutboxState(outboxId, state, result.error, result.remoteId);
+    }
+    emit sendStateChanged(outboxId, state, result.error);
+}
+
 void SyncManager::completeBodyFetch(const QString &messageId,
                                     const MailAccount &account,
                                     const MailFullBodyResult &result,
@@ -233,6 +422,7 @@ void SyncManager::pruneAccountTokens()
 
 void SyncManager::syncNow()
 {
+    retryQueuedSends();
     if (busy()) {
         return;
     }

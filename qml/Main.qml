@@ -878,6 +878,33 @@ ApplicationWindow {
         }
     }
 
+    property bool composeBusy: false
+
+    Connections {
+        target: syncManager
+        function onMailSendStateChanged(id, state, error) {
+            if (!composeBusy)
+                return
+            if (state === "sent") {
+                mailbox.sendMessage(composeTo.text, composeSubject.text, composeBody.text)
+                composeBusy = false
+                composeDialog.close()
+                composeTo.clear()
+                composeSubject.clear()
+                composeBody.clear()
+                composeStatus.text = ""
+            } else if (state === "failed") {
+                composeBusy = false
+                composeStatus.text = "Not sent: " + error
+            } else if (state === "uncertain") {
+                composeBusy = false
+                composeStatus.text = "Delivery unknown (" + error + ") — check your Sent folder before resending."
+            } else if (state === "queued" && error.length > 0) {
+                composeStatus.text = "Temporary problem, retrying: " + error
+            }
+        }
+    }
+
     Dialog {
         id: composeDialog
         modal: true
@@ -915,6 +942,32 @@ ApplicationWindow {
                 }
             }
 
+            Rectangle { Layout.fillWidth: true; height: 1; color: line }
+
+            ComboBox {
+                id: composeFrom
+                Layout.fillWidth: true
+                Layout.leftMargin: 22
+                Layout.rightMargin: 22
+                Layout.preferredHeight: 43
+                textRole: "label"
+                model: {
+                    var out = []
+                    var accounts = accountManager.accounts
+                    for (var i = 0; i < accounts.length; ++i) {
+                        var ids = accounts[i].fromIdentities && accounts[i].fromIdentities.length
+                                  ? accounts[i].fromIdentities : [accounts[i].email]
+                        for (var j = 0; j < ids.length; ++j)
+                            out.push({ label: ids[j], address: ids[j], accountId: accounts[i].id,
+                                       isDefault: ids[j] === accounts[i].defaultFrom })
+                    }
+                    return out
+                }
+                onModelChanged: {
+                    for (var i = 0; i < model.length; ++i)
+                        if (model[i].isDefault) { currentIndex = i; return }
+                }
+            }
             Rectangle { Layout.fillWidth: true; height: 1; color: line }
 
             TextField {
@@ -965,14 +1018,16 @@ ApplicationWindow {
                 Layout.leftMargin: 20
                 Layout.rightMargin: 20
                 Text {
-                    text: "Sending is not connected; this saves a local copy only."
+                    id: composeStatus
+                    text: composeFrom.count === 0 ? "Add an account to send mail." : ""
                     color: muted
                     font.pixelSize: 10
                     Layout.fillWidth: true
                 }
                 Button {
-                    text: "Save local copy"
-                    enabled: composeTo.text.trim().length > 0
+                    id: composeSend
+                    text: composeBusy ? "Sending…" : "Send"
+                    enabled: !composeBusy && composeFrom.count > 0 && composeTo.text.trim().length > 0
                              && composeSubject.text.trim().length > 0
                              && composeBody.text.trim().length > 0
                     implicitHeight: 36
@@ -984,11 +1039,11 @@ ApplicationWindow {
                         color: parent.enabled ? (parent.down ? (darkMode ? "#b4befe" : "#6047c8") : accent) : (darkMode ? "#45475a" : "#c8c3dc")
                     }
                     onClicked: {
-                        mailbox.sendMessage(composeTo.text, composeSubject.text, composeBody.text)
-                        composeDialog.close()
-                        composeTo.clear()
-                        composeSubject.clear()
-                        composeBody.clear()
+                        var choice = composeFrom.model[composeFrom.currentIndex]
+                        composeBusy = true
+                        composeStatus.text = "Sending…"
+                        syncManager.sendMail(choice.accountId, choice.address, composeTo.text, "", "",
+                                             composeSubject.text, composeBody.text)
                     }
                 }
 

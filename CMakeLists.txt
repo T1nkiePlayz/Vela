@@ -57,6 +57,10 @@ qt_add_executable(veladaemon
     src/mailstore.h
     src/imapconnection.cpp
     src/imapconnection.h
+    src/mimebuilder.cpp
+    src/mimebuilder.h
+    src/smtpclient.cpp
+    src/smtpclient.h
     src/syncclient.cpp
     src/syncclient.h
     src/syncmanager.cpp
@@ -117,6 +121,10 @@ if(BUILD_TESTING)
         src/mailmodel.h
         src/imapconnection.cpp
         src/imapconnection.h
+        src/mimebuilder.cpp
+        src/mimebuilder.h
+        src/smtpclient.cpp
+        src/smtpclient.h
         src/syncclient.cpp
         src/syncclient.h
         src/syncmanager.cpp

@@ -2,6 +2,8 @@
 
 #include "credentialvault.h"
 #include "imapconnection.h"
+#include "mimebuilder.h"
+#include "smtpclient.h"
 
 #include <QDateTime>
 #include <QElapsedTimer>
@@ -117,7 +119,8 @@ TransferResult performHttp(CURL *curl,
                            const QByteArray &bearerToken,
                            RequestBudget *budget,
                            const SyncCancellationToken &cancellation,
-                           qsizetype maximumResponseBytes = kMaximumResponseBytes)
+                           qsizetype maximumResponseBytes = kMaximumResponseBytes,
+                           const char *contentType = "Content-Type: application/x-www-form-urlencoded")
 {
     TransferResult result;
     if (cancellation && cancellation->load(std::memory_order_relaxed)) {
@@ -144,7 +147,7 @@ TransferResult performHttp(CURL *curl,
         headers = curl_slist_append(headers, authorizationHeader.constData());
     }
     if (method == QByteArrayLiteral("POST")) {
-        headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
+        headers = curl_slist_append(headers, contentType);
     }
 
     const QByteArray encodedUrl = url.toString(QUrl::FullyEncoded).toUtf8();
@@ -894,6 +897,103 @@ MailFullBodyResult GmailSyncClient::fetchPlainTextBody(
     }
     curl_easy_cleanup(curl);
     result.succeeded = true;
+    return result;
+}
+
+MailSendResult GmailSyncClient::send(const MailAccount &account,
+                                     const QString &refreshToken,
+                                     const QByteArray &rfc822,
+                                     const QString &cachedAccessToken,
+                                     const QDateTime &cachedAccessTokenExpiresAt,
+                                     SyncCancellationToken cancellation) const
+{
+    using Outcome = SmtpResult::Outcome;
+    MailSendResult result;
+    result.outcome = Outcome::Rejected;
+    if (!validAccount(account, MailProvider::Gmail, refreshToken, &result.error)) {
+        return result;
+    }
+    if (account.oauthClientId.trimmed().isEmpty()
+        || (!account.oauthCredentialClientId.isEmpty()
+            && account.oauthCredentialClientId != account.oauthClientId)) {
+        result.error = QStringLiteral("The Gmail OAuth client configuration does not match its saved credential.");
+        return result;
+    }
+    if (!isSafeHttpEndpoint(m_endpoints.tokenUrl) || !isSafeHttpEndpoint(m_endpoints.apiBaseUrl)) {
+        result.error = QStringLiteral("Gmail endpoints must use HTTPS except for loopback test endpoints.");
+        return result;
+    }
+    initializeCurl();
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        result.outcome = Outcome::Temporary;
+        result.error = QStringLiteral("Cannot initialize the Gmail network client.");
+        return result;
+    }
+    RequestBudget budget;
+    result.accessToken = cachedAccessToken;
+    result.accessTokenExpiresAt = cachedAccessTokenExpiresAt;
+    auto refresh = [&]() -> bool {
+        QUrlQuery form;
+        form.addQueryItem(QStringLiteral("client_id"), account.oauthClientId);
+        form.addQueryItem(QStringLiteral("refresh_token"), refreshToken);
+        form.addQueryItem(QStringLiteral("grant_type"), QStringLiteral("refresh_token"));
+        const TransferResult r = performHttp(curl, m_endpoints.tokenUrl, QByteArrayLiteral("POST"),
+                                             form.query(QUrl::FullyEncoded).toUtf8(), {}, &budget,
+                                             cancellation);
+        const QJsonObject object = QJsonDocument::fromJson(r.body).object();
+        result.accessToken = object.value(QStringLiteral("access_token")).toString();
+        if (!r.succeeded || result.accessToken.isEmpty()) {
+            result.outcome = Outcome::Temporary;
+            result.error = QStringLiteral("Gmail token refresh failed: %1").arg(r.error);
+            return false;
+        }
+        const int expiresIn = object.value(QStringLiteral("expires_in")).toInt();
+        result.accessTokenExpiresAt = expiresIn > 0
+            ? QDateTime::currentDateTimeUtc().addSecs(expiresIn) : QDateTime{};
+        return true;
+    };
+    if (result.accessToken.isEmpty() || !result.accessTokenExpiresAt.isValid()
+        || result.accessTokenExpiresAt <= QDateTime::currentDateTimeUtc().addSecs(60)) {
+        if (!refresh()) {
+            curl_easy_cleanup(curl);
+            return result;
+        }
+    }
+
+    const QByteArray raw = rfc822.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+    const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("raw"), QString::fromLatin1(raw)}})
+                                .toJson(QJsonDocument::Compact);
+    const QUrl url = apiUrl(m_endpoints.apiBaseUrl, QStringLiteral("/users/me/messages/send"));
+    auto post = [&]() {
+        return performHttp(curl, url, QByteArrayLiteral("POST"), body, result.accessToken.toUtf8(),
+                           &budget, cancellation, kMaximumResponseBytes,
+                           "Content-Type: application/json");
+    };
+    TransferResult response = post();
+    if (response.status == 401 && refresh()) {
+        response = post();
+    }
+    curl_easy_cleanup(curl);
+    if (!result.error.isEmpty() && response.status == 0) {
+        return result;
+    }
+    if (response.succeeded) {
+        result.outcome = Outcome::Sent;
+        result.error.clear();
+        result.remoteId = QJsonDocument::fromJson(response.body).object()
+                              .value(QStringLiteral("id")).toString();
+        return result;
+    }
+    result.error = response.error;
+    if (response.status == 429) {
+        result.outcome = Outcome::Temporary;
+    } else if (response.status >= 400 && response.status < 500) {
+        result.outcome = Outcome::Rejected;
+    } else {
+        // Transport failure or 5xx after the body was sent: delivery is unknown.
+        result.outcome = Outcome::Uncertain;
+    }
     return result;
 }
 

@@ -23,6 +23,13 @@ DaemonServer::DaemonServer(SyncManager *sync, QObject *parent)
     m_server->setSocketOptions(QLocalServer::UserAccessOption);
     connect(m_server, &QLocalServer::newConnection, this, &DaemonServer::onConnection);
     connect(m_sync, &SyncManager::statusChanged, this, [this]() { sendStatus(); });
+    connect(m_sync, &SyncManager::sendStateChanged, this,
+            [this](const QString &id, const QString &state, const QString &error) {
+        broadcast(encode({{QStringLiteral("ev"), QStringLiteral("sendState")},
+                          {QStringLiteral("id"), id},
+                          {QStringLiteral("state"), state},
+                          {QStringLiteral("error"), error}}));
+    });
     connect(m_sync, &SyncManager::messagesUpdated, this, [this]() {
         broadcast(encode({{QStringLiteral("ev"), QStringLiteral("messagesUpdated")}}));
     });
@@ -74,7 +81,7 @@ void DaemonServer::onReadyRead(QLocalSocket *socket)
 {
     while (socket->canReadLine()) {
         const QByteArray line = socket->readLine();
-        if (line.size() > 65536) {
+        if (line.size() > 32 * 1024 * 1024) {
             continue;
         }
         const QJsonObject msg = QJsonDocument::fromJson(line).object();
@@ -85,6 +92,20 @@ void DaemonServer::onReadyRead(QLocalSocket *socket)
             m_sync->fetchFullBody(msg.value(QStringLiteral("messageId")).toString(),
                                   msg.value(QStringLiteral("accountId")).toString(),
                                   msg.value(QStringLiteral("remoteId")).toString());
+        } else if (op == QLatin1String("send")) {
+            QString sendError;
+            const QString outboxId = m_sync->sendMessage(msg.toVariantMap(), &sendError);
+            if (outboxId.isEmpty()) {
+                socket->write(encode({{QStringLiteral("ev"), QStringLiteral("sendState")},
+                                      {QStringLiteral("clientRef"), msg.value(QStringLiteral("clientRef"))},
+                                      {QStringLiteral("id"), QString{}},
+                                      {QStringLiteral("state"), QStringLiteral("failed")},
+                                      {QStringLiteral("error"), sendError}}));
+            } else {
+                socket->write(encode({{QStringLiteral("ev"), QStringLiteral("sendQueued")},
+                                      {QStringLiteral("clientRef"), msg.value(QStringLiteral("clientRef"))},
+                                      {QStringLiteral("id"), outboxId}}));
+            }
         } else if (op == QLatin1String("cancelAccount")) {
             m_sync->cancelAccountSync(msg.value(QStringLiteral("accountId")).toString());
         } else if (op == QLatin1String("prune")) {

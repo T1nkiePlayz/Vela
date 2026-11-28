@@ -1,5 +1,11 @@
 #include "daemonlink.h"
 
+#include <QUuid>
+
+#include <QRegularExpression>
+
+#include <QJsonArray>
+
 #include "app_paths.h"
 
 #include <QCoreApplication>
@@ -58,6 +64,35 @@ void DaemonLink::syncNow()
     send({{QStringLiteral("op"), QStringLiteral("syncNow")}});
 }
 
+void DaemonLink::sendMail(const QString &accountId, const QString &from, const QString &to,
+                          const QString &cc, const QString &bcc, const QString &subject,
+                          const QString &body)
+{
+    auto split = [](const QString &text) {
+        QJsonArray array;
+        for (const QString &part : text.split(QRegularExpression(QStringLiteral("[,;\\n]")),
+                                              Qt::SkipEmptyParts)) {
+            array.append(part.trimmed());
+        }
+        return array;
+    };
+    const QString ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    if (m_socket->state() != QLocalSocket::ConnectedState) {
+        emit mailSendStateChanged(ref, QStringLiteral("failed"),
+                                  QStringLiteral("Background service is not running."));
+        return;
+    }
+    send({{QStringLiteral("op"), QStringLiteral("send")},
+          {QStringLiteral("clientRef"), ref},
+          {QStringLiteral("accountId"), accountId},
+          {QStringLiteral("from"), from},
+          {QStringLiteral("to"), split(to)},
+          {QStringLiteral("cc"), split(cc)},
+          {QStringLiteral("bcc"), split(bcc)},
+          {QStringLiteral("subject"), subject},
+          {QStringLiteral("body"), body}});
+}
+
 void DaemonLink::fetchFullBody(const QString &messageId, const QString &accountId,
                                const QString &remoteId)
 {
@@ -91,6 +126,13 @@ void DaemonLink::onReadyRead()
             m_status = msg.value(QStringLiteral("status")).toString();
             m_busy = msg.value(QStringLiteral("busy")).toBool();
             emit statusChanged();
+        } else if (ev == QLatin1String("sendState")) {
+            emit mailSendStateChanged(msg.value(QStringLiteral("id")).toString(),
+                                      msg.value(QStringLiteral("state")).toString(),
+                                      msg.value(QStringLiteral("error")).toString());
+        } else if (ev == QLatin1String("sendQueued")) {
+            emit mailSendStateChanged(msg.value(QStringLiteral("id")).toString(),
+                                      QStringLiteral("queued"), {});
         } else if (ev == QLatin1String("messagesUpdated")) {
             emit messagesUpdated();
         } else if (ev == QLatin1String("body")) {

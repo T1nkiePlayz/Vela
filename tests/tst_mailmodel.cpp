@@ -7,6 +7,8 @@
 #include "mailstore.h"
 #include "syncclient.h"
 #include "syncmanager.h"
+#include "mimebuilder.h"
+#include "smtpclient.h"
 
 #include <QDesktopServices>
 #include <QDir>
@@ -429,6 +431,80 @@ private:
     QTcpServer m_server;
     QList<QByteArray> m_commands;
     quint64 m_uidNext = 106;
+};
+
+class MockSmtpServer final : public QObject
+{
+public:
+    enum class Mode { Accept, RejectRecipient, DropAfterData };
+
+    explicit MockSmtpServer(Mode mode = Mode::Accept) : m_mode(mode)
+    {
+        connect(&m_server, &QTcpServer::newConnection, this, [this]() {
+            while (QTcpSocket *socket = m_server.nextPendingConnection()) {
+                socket->write("220 mock ESMTP\r\n");
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket]() { onData(socket); });
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            }
+        });
+        m_server.listen(QHostAddress::LocalHost, 0);
+    }
+
+    bool isListening() const { return m_server.isListening(); }
+    QUrl url() const { return QUrl(QStringLiteral("smtp://127.0.0.1:%1").arg(m_server.serverPort())); }
+    QList<QByteArray> commands() const { return m_commands; }
+    QByteArray data() const { return m_data; }
+
+private:
+    void onData(QTcpSocket *socket)
+    {
+        QByteArray buffer = socket->property("buf").toByteArray() + socket->readAll();
+        while (true) {
+            if (socket->property("inData").toBool()) {
+                const qsizetype end = buffer.indexOf("\r\n.\r\n");
+                if (end < 0) {
+                    break;
+                }
+                m_data = buffer.left(end + 2);
+                buffer.remove(0, end + 5);
+                socket->setProperty("inData", false);
+                if (m_mode == Mode::DropAfterData) {
+                    socket->disconnectFromHost();
+                    return;
+                }
+                socket->write("250 2.0.0 queued\r\n");
+                continue;
+            }
+            const qsizetype eol = buffer.indexOf("\r\n");
+            if (eol < 0) {
+                break;
+            }
+            const QByteArray line = buffer.left(eol);
+            buffer.remove(0, eol + 2);
+            m_commands.append(line);
+            const QByteArray upper = line.toUpper();
+            if (upper.startsWith("EHLO")) {
+                socket->write("250-mock\r\n250-PIPELINING\r\n250-8BITMIME\r\n250 AUTH PLAIN\r\n");
+            } else if (upper.startsWith("AUTH PLAIN")) {
+                socket->write("235 2.7.0 ok\r\n");
+            } else if (upper.startsWith("RCPT") && m_mode == Mode::RejectRecipient) {
+                socket->write("550 5.1.1 no such user\r\n");
+            } else if (upper == "DATA") {
+                socket->write("354 go ahead\r\n");
+                socket->setProperty("inData", true);
+            } else if (upper == "QUIT") {
+                socket->write("221 bye\r\n");
+            } else {
+                socket->write("250 ok\r\n");
+            }
+        }
+        socket->setProperty("buf", buffer);
+    }
+
+    QTcpServer m_server;
+    Mode m_mode;
+    QList<QByteArray> m_commands;
+    QByteArray m_data;
 };
 
 bool waitForWorker(std::atomic_bool &finished, std::thread &worker, int timeoutMs = 10'000)
@@ -1117,6 +1193,74 @@ private slots:
             PurelyMailImapClient(insecure).sync(account, QStringLiteral("fixture-password"), {});
         QVERIFY(!insecureBatch.succeeded);
         QVERIFY(insecureBatch.error.contains(QStringLiteral("TLS")));
+    }
+
+    void mimeBuilderEncodesAndRejectsInjection()
+    {
+        OutgoingMessage m;
+        m.fromAddress = QStringLiteral("me@example.test");
+        m.fromName = QStringLiteral("Zoë");
+        m.to = {QStringLiteral("Ann <ann@example.test>")};
+        m.bcc = {QStringLiteral("secret@example.test")};
+        m.subject = QStringLiteral("Héllo");
+        m.plainText = QStringLiteral(".dot line\nsecond");
+        QString error;
+        const QByteArray raw = MimeBuilder::build(m, &error);
+        QVERIFY2(!raw.isEmpty(), qPrintable(error));
+        QVERIFY(raw.contains("Subject: =?UTF-8?B?"));
+        QVERIFY(!raw.contains("secret@example.test"));
+        QVERIFY(raw.contains("To: \"Ann\" <ann@example.test>"));
+        QCOMPARE(MimeBuilder::envelopeRecipients(m),
+                 (QStringList{QStringLiteral("ann@example.test"), QStringLiteral("secret@example.test")}));
+
+        OutgoingMessage bad = m;
+        bad.subject = QStringLiteral("x\r\nBcc: evil@example.test");
+        QVERIFY(MimeBuilder::build(bad, &error).isEmpty());
+        bad = m;
+        bad.to = {QStringLiteral("a@example.test\r\nRCPT TO:<x@example.test>")};
+        QVERIFY(MimeBuilder::build(bad, &error).isEmpty());
+        QCOMPARE(SmtpClient::dotStuff("a\r\n.b\r\n"), QByteArray("a\r\n..b\r\n.\r\n"));
+    }
+
+    void smtpClientSendsPipelinedAndClassifiesOutcomes()
+    {
+        OutgoingMessage m;
+        m.fromAddress = QStringLiteral("me@example.test");
+        m.to = {QStringLiteral("ann@example.test"), QStringLiteral("bob@example.test")};
+        m.subject = QStringLiteral("Hi");
+        m.plainText = QStringLiteral(".leading dot");
+        QString error;
+        const QByteArray raw = MimeBuilder::build(m, &error);
+        QVERIFY(!raw.isEmpty());
+
+        auto run = [&](MockSmtpServer &server) {
+            SmtpEndpoint endpoint;
+            endpoint.url = server.url();
+            SmtpResult result;
+            std::atomic_bool finished = false;
+            std::thread worker([&]() {
+                result = SmtpClient(endpoint, 10'000).send(
+                    QStringLiteral("me@example.test"), QStringLiteral("pw"),
+                    QStringLiteral("me@example.test"), MimeBuilder::envelopeRecipients(m), raw);
+                finished.store(true);
+            });
+            const bool ok = waitForWorker(finished, worker);
+            Q_ASSERT(ok);
+            return result;
+        };
+
+        MockSmtpServer accept;
+        QVERIFY(accept.isListening());
+        const SmtpResult sent = run(accept);
+        QVERIFY2(sent.outcome == SmtpResult::Outcome::Sent, qPrintable(sent.error));
+        QVERIFY(accept.data().contains("\r\n..leading dot"));
+        QVERIFY(accept.commands().contains("RCPT TO:<bob@example.test>"));
+
+        MockSmtpServer reject(MockSmtpServer::Mode::RejectRecipient);
+        QCOMPARE(run(reject).outcome, SmtpResult::Outcome::Rejected);
+
+        MockSmtpServer drop(MockSmtpServer::Mode::DropAfterData);
+        QCOMPARE(run(drop).outcome, SmtpResult::Outcome::Uncertain);
     }
 
     void syncReconciliationIntervalStaysWithinBound()
