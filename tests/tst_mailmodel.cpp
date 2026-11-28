@@ -1,14 +1,157 @@
+#include "accountmanager.h"
 #include "app_paths.h"
+#include "credentialvault.h"
+#include "gmailidentityverifier.h"
+#include "gmailoauthsession.h"
 #include "mailmodel.h"
 #include "mailstore.h"
 
 #include <QDir>
 #include <QStandardPaths>
 #include <QSignalSpy>
+#include <QHostAddress>
+#include <QHash>
+#include <QUrlQuery>
 #include <QSqlDatabase>
 #include <QSqlQuery>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QtTest>
+
+#include <atomic>
+#include <utility>
+
+class FakeCredentialVault final : public CredentialVault
+{
+public:
+    QHash<QString, QString> credentials;
+    bool removeSucceeds = true;
+    bool loadSucceeds = true;
+    QString loadError = QStringLiteral("Simulated keyring failure.");
+    std::atomic_int loadCalls = 0;
+    std::atomic<QThread *> lastLoadThread = nullptr;
+    bool store(const QString &accountId, const QString &kind, const QString &secret, QString *) override
+    {
+        credentials.insert(accountId + u'/' + kind, secret);
+        return true;
+    }
+    bool load(const QString &accountId, const QString &kind, QString *secret, bool *found,
+              QString *error) override
+    {
+        loadCalls.fetch_add(1);
+        lastLoadThread.store(QThread::currentThread());
+        if (!loadSucceeds) {
+            if (error) {
+                *error = loadError;
+            }
+            return false;
+        }
+        const auto it = credentials.constFind(accountId + u'/' + kind);
+        *found = it != credentials.cend();
+        *secret = *found ? it.value() : QString{};
+        return true;
+    }
+    bool remove(const QString &accountId, const QString &kind, QString *error) override
+    {
+        if (!removeSucceeds && error) {
+            *error = QStringLiteral("Simulated keyring failure.");
+        }
+        if (removeSucceeds) {
+            credentials.remove(accountId + u'/' + kind);
+        }
+        return removeSucceeds;
+    }
+};
+
+class MockOAuthServer final : public QObject
+{
+public:
+    explicit MockOAuthServer(QString userEmail, bool emailVerified = true)
+        : m_userEmail(std::move(userEmail))
+        , m_emailVerified(emailVerified)
+    {
+        connect(&m_server, &QTcpServer::newConnection, this, [this]() {
+            while (QTcpSocket *socket = m_server.nextPendingConnection()) {
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
+                    const QByteArray request = socket->readAll();
+                    const QList<QByteArray> lines = request.split('\n');
+                    const QByteArray path = lines.value(0).split(' ').value(1);
+                    for (const QByteArray &line : lines) {
+                        if (line.trimmed().startsWith("Authorization:")) {
+                            m_authorizationHeader = QString::fromUtf8(line.trimmed().mid(14)).trimmed();
+                        }
+                    }
+
+                    QByteArray body;
+                    if (path.startsWith("/token")) {
+                        body = R"({"access_token":"fixture-access-token","expires_in":3600,"id_token":"fixture-id-token","refresh_token":"fixture-refresh-token","token_type":"Bearer"})";
+                    } else if (path.startsWith("/userinfo")) {
+                        body = QStringLiteral("{\"email\":\"%1\",\"email_verified\":%2}")
+                                   .arg(m_userEmail, m_emailVerified ? QStringLiteral("true")
+                                                                    : QStringLiteral("false"))
+                                   .toUtf8();
+                    } else {
+                        body = R"({"error":"not found"})";
+                    }
+                    const QByteArray response = QByteArrayLiteral("HTTP/1.1 200 OK\r\n")
+                        + QByteArrayLiteral("Content-Type: application/json\r\n")
+                        + QByteArrayLiteral("Connection: close\r\nContent-Length: ")
+                        + QByteArray::number(body.size())
+                        + QByteArrayLiteral("\r\n\r\n") + body;
+                    socket->write(response);
+                    socket->waitForBytesWritten(1000);
+                    socket->disconnectFromHost();
+                    connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                });
+            }
+        });
+        m_server.listen(QHostAddress::LocalHost, 0);
+    }
+
+    bool isListening() const { return m_server.isListening(); }
+    QString authorizationHeader() const { return m_authorizationHeader; }
+    QUrl url(const QString &path) const
+    {
+        return QUrl(QStringLiteral("http://127.0.0.1:%1%2")
+                        .arg(m_server.serverPort())
+                        .arg(path));
+    }
+
+private:
+    QTcpServer m_server;
+    QString m_userEmail;
+    bool m_emailVerified = true;
+    QString m_authorizationHeader;
+};
+
+bool deliverOAuthCallback(const QUrl &authorizationUrl)
+{
+    const QUrlQuery parameters(authorizationUrl);
+    const QUrl redirect(parameters.queryItemValue(QStringLiteral("redirect_uri")));
+    const QString state = parameters.queryItemValue(QStringLiteral("state"));
+    if (!redirect.isValid() || redirect.port() <= 0 || state.isEmpty()) {
+        return false;
+    }
+
+    QUrlQuery callbackQuery;
+    callbackQuery.addQueryItem(QStringLiteral("code"), QStringLiteral("fixture-code"));
+    callbackQuery.addQueryItem(QStringLiteral("state"), state);
+    const QByteArray request = QByteArrayLiteral("GET ")
+        + redirect.path().toUtf8() + QByteArrayLiteral("?")
+        + callbackQuery.query(QUrl::FullyEncoded).toUtf8()
+        + QByteArrayLiteral(" HTTP/1.1\r\nHost: ")
+        + redirect.authority().toUtf8()
+        + QByteArrayLiteral("\r\nConnection: close\r\n\r\n");
+
+    QTcpSocket callback;
+    callback.connectToHost(redirect.host(), redirect.port());
+    if (!callback.waitForConnected(1000)) {
+        return false;
+    }
+    return callback.write(request) == request.size() && callback.flush();
+}
 
 class MailModelTest final : public QObject
 {
@@ -145,21 +288,429 @@ private slots:
         inspection.setDatabaseName(databasePath);
         QVERIFY(inspection.open());
         QSqlQuery query(inspection);
-        QVERIFY(query.exec(QStringLiteral("PRAGMA table_info(accounts)")));
-        QStringList columns;
-        while (query.next()) {
-            columns.append(query.value(1).toString().toLower());
-        }
-        QVERIFY(!columns.isEmpty());
-        for (const QString &column : columns) {
-            QVERIFY(!column.contains(QStringLiteral("password")));
-            QVERIFY(!column.contains(QStringLiteral("token")));
-            QVERIFY(!column.contains(QStringLiteral("secret")));
+        const QStringList credentialFreeTables{
+            QStringLiteral("accounts"),
+            QStringLiteral("account_identities")
+        };
+        for (const QString &table : credentialFreeTables) {
+            QVERIFY(query.exec(QStringLiteral("PRAGMA table_info(%1)").arg(table)));
+            QStringList columns;
+            while (query.next()) {
+                columns.append(query.value(1).toString().toLower());
+            }
+            QVERIFY(!columns.isEmpty());
+            for (const QString &column : columns) {
+                QVERIFY(!column.contains(QStringLiteral("password")));
+                QVERIFY(!column.contains(QStringLiteral("token")));
+                QVERIFY(!column.contains(QStringLiteral("secret")));
+            }
         }
 
         inspection.close();
         inspection = {};
         QSqlDatabase::removeDatabase(connectionName);
+    }
+
+    void accountMetadataAndSenderIdentitiesSurviveRestart()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString databasePath = directory.filePath(QStringLiteral("mail.sqlite3"));
+
+        MailAccount account;
+        account.id = QStringLiteral("purelymail-test-account");
+        account.provider = MailProvider::PurelyMail;
+        account.email = QStringLiteral("owner@example.test");
+        account.displayName = QStringLiteral("Test account");
+        account.fromIdentities = {
+            QStringLiteral("owner@example.test"),
+            QStringLiteral("support@example.test"),
+            QStringLiteral("ashton@example.test")
+        };
+        account.defaultFrom = QStringLiteral("support@example.test");
+
+        {
+            MailStore store;
+            QString error;
+            QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+            QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        }
+
+        {
+            MailStore store;
+            QString error;
+            QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+            QList<MailAccount> accounts;
+            QVERIFY2(store.loadAccounts(&accounts, &error), qPrintable(error));
+            QCOMPARE(accounts.size(), 1);
+            QCOMPARE(accounts.first().provider, MailProvider::PurelyMail);
+            QCOMPARE(accounts.first().email, account.email);
+            QCOMPARE(accounts.first().fromIdentities, account.fromIdentities);
+            QCOMPARE(accounts.first().defaultFrom, account.defaultFrom);
+
+            QVERIFY2(store.removeAccount(account.id, &error), qPrintable(error));
+            QVERIFY2(store.loadAccounts(&accounts, &error), qPrintable(error));
+            QVERIFY(accounts.isEmpty());
+            QVERIFY(!store.removeAccount(account.id, &error));
+        }
+    }
+
+    void gmailOAuthClientIdSurvivesRestart()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString databasePath = directory.filePath(QStringLiteral("mail.sqlite3"));
+
+        const QString clientId = QStringLiteral("desktop-client.apps.googleusercontent.com");
+        {
+            MailStore store;
+            FakeCredentialVault vault;
+            QString error;
+            QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+            AccountManager manager(&store, &vault);
+            QVERIFY(manager.initializationError().isEmpty());
+            const QString accountId = manager.addAccount(
+                QStringLiteral("gmail"), QStringLiteral("owner@example.test"),
+                QString{}, clientId);
+            QVERIFY2(!accountId.isEmpty(), qPrintable(manager.lastError()));
+        }
+        {
+            MailStore store;
+            QString error;
+            QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+            QList<MailAccount> accounts;
+            QVERIFY2(store.loadAccounts(&accounts, &error), qPrintable(error));
+            QCOMPARE(accounts.size(), 1);
+            QCOMPARE(accounts.first().oauthClientId, clientId);
+        }
+    }
+
+    void accountManagerMaintainsSenderAliasesAndDefault()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        AccountManager manager(&store, &vault);
+        QVERIFY(manager.initializationError().isEmpty());
+
+        const QString accountId = manager.addAccount(
+            QStringLiteral("purelymail"), QStringLiteral("owner@example.test"), QStringLiteral("Test"));
+        QVERIFY(!accountId.isEmpty());
+        QVERIFY(manager.addSenderIdentity(accountId, QStringLiteral("support@example.test")));
+        QVERIFY(!manager.addSenderIdentity(accountId, QStringLiteral("support@example.test")));
+        QVERIFY(manager.setDefaultFrom(accountId, QStringLiteral("support@example.test")));
+        QVERIFY(!manager.removeSenderIdentity(accountId, QStringLiteral("owner@example.test")));
+
+        const QVariantMap account = manager.accounts().first().toMap();
+        QCOMPARE(account.value(QStringLiteral("defaultFrom")).toString(),
+                 QStringLiteral("support@example.test"));
+        QCOMPARE(account.value(QStringLiteral("fromIdentities")).toStringList(),
+                 QStringList({QStringLiteral("owner@example.test"),
+                              QStringLiteral("support@example.test")}));
+    }
+
+    void failedKeyringCleanupPreservesAccountMetadata()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        AccountManager manager(&store, &vault);
+        const QString accountId = manager.addAccount(
+            QStringLiteral("gmail"), QStringLiteral("owner@example.test"), QString{});
+        QVERIFY2(!accountId.isEmpty(), qPrintable(manager.lastError()));
+
+        vault.removeSucceeds = false;
+        QVERIFY(!manager.removeAccount(accountId));
+        QVERIFY(!manager.lastError().isEmpty());
+        QCOMPARE(manager.accounts().size(), 1);
+        QList<MailAccount> storedAccounts;
+        QVERIFY2(store.loadAccounts(&storedAccounts, &error), qPrintable(error));
+        QCOMPARE(storedAccounts.size(), 1);
+        QCOMPARE(storedAccounts.first().id, accountId);
+    }
+
+    void keyringStatusLookupIsDeferredAndRunsOffTheGuiThread()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        {
+            MailAccount account;
+            account.id = QStringLiteral("gmail-keyring-status");
+            account.provider = MailProvider::Gmail;
+            account.email = QStringLiteral("owner@example.test");
+            account.fromIdentities = {account.email};
+            account.defaultFrom = account.email;
+            QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        }
+
+        vault.loadSucceeds = false;
+        AccountManager manager(&store, &vault);
+        QVERIFY(manager.initializationError().isEmpty());
+        QCOMPARE(vault.loadCalls.load(), 0);
+
+        QSignalSpy statusFinished(&manager, &AccountManager::authorizationStatusCheckFinished);
+        manager.refreshAuthorizationStatus();
+        QTRY_COMPARE(statusFinished.size(), 1);
+        QVERIFY(vault.lastLoadThread.load() != QThread::currentThread());
+        QCOMPARE(manager.accounts().first().toMap()
+                     .value(QStringLiteral("authorizationStatus")).toString(),
+                 QStringLiteral("unavailable"));
+        QVERIFY(manager.lastError().contains(vault.loadError));
+    }
+
+    void gmailAuthorizationStateIsReadFromCredentialVault()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+
+        MailAccount account;
+        account.id = QStringLiteral("gmail-test-account");
+        account.provider = MailProvider::Gmail;
+        account.email = QStringLiteral("owner@example.test");
+        account.fromIdentities = {account.email};
+        account.defaultFrom = account.email;
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        QVERIFY(vault.store(account.id, QStringLiteral("gmail-refresh-token"),
+                            QStringLiteral("fixture-only-token"), nullptr));
+
+        AccountManager manager(&store, &vault);
+        QVERIFY(manager.initializationError().isEmpty());
+        QSignalSpy statusFinished(&manager, &AccountManager::authorizationStatusCheckFinished);
+        manager.refreshAuthorizationStatus();
+        QTRY_COMPARE(statusFinished.size(), 1);
+        QCOMPARE(manager.accounts().first().toMap().value(QStringLiteral("authorized")).toBool(), true);
+    }
+
+    void versionOneAccountsMigratePrimarySenderIdentity()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString databasePath = directory.filePath(QStringLiteral("mail.sqlite3"));
+        const QString connectionName = QStringLiteral("version-one-schema");
+        {
+            QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+            database.setDatabaseName(databasePath);
+            QVERIFY(database.open());
+            QSqlQuery query(database);
+            QVERIFY(query.exec(QStringLiteral(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY NOT NULL, provider TEXT NOT NULL, "
+                "email TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, "
+                "created_at TEXT NOT NULL, UNIQUE(provider, email))")));
+            QVERIFY(query.exec(QStringLiteral(
+                "INSERT INTO accounts VALUES ('existing', 'gmail', 'owner@example.test', 'Owner', 1, '2026-01-01')")));
+            QVERIFY(query.exec(QStringLiteral("PRAGMA user_version=1")));
+            database.close();
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+        QList<MailAccount> accounts;
+        QVERIFY2(store.loadAccounts(&accounts, &error), qPrintable(error));
+        QCOMPARE(accounts.size(), 1);
+        QCOMPARE(accounts.first().fromIdentities, QStringList{QStringLiteral("owner@example.test")});
+        QCOMPARE(accounts.first().defaultFrom, QStringLiteral("owner@example.test"));
+    }
+
+    void versionTwoAccountsMigrateOAuthClientConfiguration()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString databasePath = directory.filePath(QStringLiteral("mail.sqlite3"));
+        const QString connectionName = QStringLiteral("version-two-schema");
+        {
+            QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+            database.setDatabaseName(databasePath);
+            QVERIFY(database.open());
+            QSqlQuery query(database);
+            QVERIFY(query.exec(QStringLiteral(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY NOT NULL, provider TEXT NOT NULL, "
+                "email TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, "
+                "created_at TEXT NOT NULL, UNIQUE(provider, email))")));
+            QVERIFY(query.exec(QStringLiteral(
+                "CREATE TABLE account_identities (account_id TEXT NOT NULL, email TEXT NOT NULL, "
+                "is_default INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(account_id, email))")));
+            QVERIFY(query.exec(QStringLiteral(
+                "INSERT INTO accounts VALUES ('existing', 'gmail', 'owner@example.test', 'Owner', 1, '2026-01-01')")));
+            QVERIFY(query.exec(QStringLiteral(
+                "INSERT INTO account_identities VALUES ('existing', 'owner@example.test', 1, 0)")));
+            QVERIFY(query.exec(QStringLiteral("PRAGMA user_version=2")));
+            database.close();
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+        QList<MailAccount> accounts;
+        QVERIFY2(store.loadAccounts(&accounts, &error), qPrintable(error));
+        QCOMPARE(accounts.size(), 1);
+        QCOMPARE(accounts.first().oauthClientId, QString{});
+    }
+
+    void gmailAuthorizationUsesLoopbackAndPkce()
+    {
+        FakeCredentialVault vault;
+        GmailOAuthSession session(&vault);
+        QSignalSpy authorizationUrl(&session, &GmailOAuthSession::authorizationUrlReady);
+        QString error;
+
+        QVERIFY(!session.isListening());
+        QVERIFY2(session.startAuthorization(QStringLiteral("test-gmail-account"),
+                                            QStringLiteral("owner@example.test"),
+                                            QStringLiteral("desktop-client-id"),
+                                            &error),
+                 qPrintable(error));
+        QVERIFY(session.isListening());
+        QVERIFY(session.callbackPort() > 0);
+        QTRY_COMPARE(authorizationUrl.size(), 1);
+
+        const QUrl url = authorizationUrl.constFirst().constFirst().toUrl();
+        const QUrlQuery query(url);
+        QCOMPARE(url.scheme(), QStringLiteral("https"));
+        QCOMPARE(url.host(), QStringLiteral("accounts.google.com"));
+        QCOMPARE(query.queryItemValue(QStringLiteral("code_challenge_method")), QStringLiteral("S256"));
+        QVERIFY(!query.queryItemValue(QStringLiteral("code_challenge")).isEmpty());
+        QVERIFY(!query.queryItemValue(QStringLiteral("state")).isEmpty());
+        const QString scope = query.queryItemValue(QStringLiteral("scope"));
+        QVERIFY(scope.contains(QStringLiteral("gmail.modify")));
+        QVERIFY(!scope.contains(QStringLiteral("gmail.send")));
+        QVERIFY(scope.contains(QStringLiteral("openid")));
+        QVERIFY(scope.contains(QStringLiteral("email")));
+        QCOMPARE(query.queryItemValue(QStringLiteral("access_type")), QStringLiteral("offline"));
+        QCOMPARE(query.queryItemValue(QStringLiteral("prompt")), QStringLiteral("consent"));
+
+        const QUrl callback(query.queryItemValue(QStringLiteral("redirect_uri")));
+        QCOMPARE(callback.scheme(), QStringLiteral("http"));
+        QVERIFY(QHostAddress(callback.host()).isLoopback());
+        QCOMPARE(callback.port(), session.callbackPort());
+        QVERIFY(!query.hasQueryItem(QStringLiteral("client_secret")));
+
+        QString secondAuthorizationError;
+        QVERIFY(!session.startAuthorization(QStringLiteral("another-account"),
+                                            QStringLiteral("other@example.test"),
+                                            QStringLiteral("desktop-client-id"),
+                                            &secondAuthorizationError));
+        QVERIFY(!secondAuthorizationError.isEmpty());
+        session.cancel();
+        QVERIFY(!session.isListening());
+        QVERIFY2(session.startAuthorization(QStringLiteral("test-gmail-account"),
+                                            QStringLiteral("owner@example.test"),
+                                            QStringLiteral("desktop-client-id"),
+                                            &error),
+                 qPrintable(error));
+        QTRY_COMPARE(authorizationUrl.size(), 2);
+        session.cancel();
+        QVERIFY(!session.isListening());
+    }
+
+    void gmailAuthorizationSavesTokenOnlyForVerifiedMatchingMailbox()
+    {
+        MockOAuthServer server(QStringLiteral("owner@example.test"));
+        QVERIFY(server.isListening());
+        GmailOAuthEndpoints endpoints;
+        endpoints.authorization = server.url(QStringLiteral("/authorize"));
+        endpoints.token = server.url(QStringLiteral("/token"));
+        endpoints.userInfo = server.url(QStringLiteral("/userinfo"));
+        FakeCredentialVault vault;
+        GmailOAuthSession session(&vault, endpoints);
+        QSignalSpy authorizationUrl(&session, &GmailOAuthSession::authorizationUrlReady);
+        QSignalSpy authorized(&session, &GmailOAuthSession::accountAuthorized);
+        QSignalSpy failed(&session, &GmailOAuthSession::authorizationFailed);
+        QString error;
+
+        QVERIFY2(session.startAuthorization(QStringLiteral("gmail-account"),
+                                            QStringLiteral("owner@example.test"),
+                                            QStringLiteral("fixture-client-id"),
+                                            &error),
+                 qPrintable(error));
+        QTRY_COMPARE(authorizationUrl.size(), 1);
+        QVERIFY(deliverOAuthCallback(authorizationUrl.constFirst().constFirst().toUrl()));
+        QTRY_COMPARE(authorized.size(), 1);
+        QCOMPARE(failed.size(), 0);
+        QCOMPARE(vault.credentials.value(QStringLiteral("gmail-account/gmail-refresh-token")),
+                 QStringLiteral("fixture-refresh-token"));
+        QCOMPARE(server.authorizationHeader(), QStringLiteral("Bearer fixture-access-token"));
+    }
+
+    void gmailAuthorizationRejectsDifferentVerifiedMailboxWithoutSavingToken()
+    {
+        MockOAuthServer server(QStringLiteral("someone-else@example.test"));
+        QVERIFY(server.isListening());
+        GmailOAuthEndpoints endpoints;
+        endpoints.authorization = server.url(QStringLiteral("/authorize"));
+        endpoints.token = server.url(QStringLiteral("/token"));
+        endpoints.userInfo = server.url(QStringLiteral("/userinfo"));
+        FakeCredentialVault vault;
+        GmailOAuthSession session(&vault, endpoints);
+        QSignalSpy authorizationUrl(&session, &GmailOAuthSession::authorizationUrlReady);
+        QSignalSpy authorized(&session, &GmailOAuthSession::accountAuthorized);
+        QSignalSpy failed(&session, &GmailOAuthSession::authorizationFailed);
+        QString error;
+
+        QVERIFY2(session.startAuthorization(QStringLiteral("gmail-account"),
+                                            QStringLiteral("owner@example.test"),
+                                            QStringLiteral("fixture-client-id"),
+                                            &error),
+                 qPrintable(error));
+        QTRY_COMPARE(authorizationUrl.size(), 1);
+        QVERIFY(deliverOAuthCallback(authorizationUrl.constFirst().constFirst().toUrl()));
+        QTRY_COMPARE(failed.size(), 1);
+        QCOMPARE(authorized.size(), 0);
+        QVERIFY(failed.constFirst().constFirst().toString().contains(QStringLiteral("does not match")));
+        QVERIFY(!vault.credentials.contains(QStringLiteral("gmail-account/gmail-refresh-token")));
+    }
+
+    void gmailAuthorizationRejectsUnverifiedMailboxWithoutSavingToken()
+    {
+        MockOAuthServer server(QStringLiteral("owner@example.test"), false);
+        QVERIFY(server.isListening());
+        GmailOAuthEndpoints endpoints;
+        endpoints.authorization = server.url(QStringLiteral("/authorize"));
+        endpoints.token = server.url(QStringLiteral("/token"));
+        endpoints.userInfo = server.url(QStringLiteral("/userinfo"));
+        FakeCredentialVault vault;
+        GmailOAuthSession session(&vault, endpoints);
+        QSignalSpy authorizationUrl(&session, &GmailOAuthSession::authorizationUrlReady);
+        QSignalSpy authorized(&session, &GmailOAuthSession::accountAuthorized);
+        QSignalSpy failed(&session, &GmailOAuthSession::authorizationFailed);
+        QString error;
+
+        QVERIFY2(session.startAuthorization(QStringLiteral("gmail-account"),
+                                            QStringLiteral("owner@example.test"),
+                                            QStringLiteral("fixture-client-id"),
+                                            &error),
+                 qPrintable(error));
+        QTRY_COMPARE(authorizationUrl.size(), 1);
+        QVERIFY(deliverOAuthCallback(authorizationUrl.constFirst().constFirst().toUrl()));
+        QTRY_COMPARE(failed.size(), 1);
+        QCOMPARE(authorized.size(), 0);
+        QVERIFY(failed.constFirst().constFirst().toString().contains(QStringLiteral("verified email")));
+        QVERIFY(!vault.credentials.contains(QStringLiteral("gmail-account/gmail-refresh-token")));
+    }
+
+    void credentialVaultRejectsInvalidIdentifiersWithoutKeyringAccess()
+    {
+        SecretServiceCredentialVault vault;
+        QString error;
+        QVERIFY(!vault.store(QString{}, QStringLiteral("gmail-refresh-token"),
+                             QStringLiteral("not-a-real-credential"), &error));
+        QVERIFY(!error.isEmpty());
     }
 };
 

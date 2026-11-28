@@ -1,5 +1,7 @@
+#include "accountmanager.h"
 #include "mailmodel.h"
 #include "app_paths.h"
+#include "credentialvault.h"
 #include "mailstore.h"
 
 #include <QGuiApplication>
@@ -31,6 +33,13 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    SecretServiceCredentialVault credentialVault;
+    AccountManager accountManager(&store, &credentialVault);
+    if (!accountManager.initializationError().isEmpty()) {
+        std::fprintf(stderr, "%s\n", qPrintable(accountManager.initializationError()));
+        return 1;
+    }
+
     MailModel mailbox(&store);
     if (!mailbox.initializationError().isEmpty()) {
         std::fprintf(stderr, "%s\n", qPrintable(mailbox.initializationError()));
@@ -39,8 +48,14 @@ int main(int argc, char *argv[])
     QObject::connect(&mailbox, &MailModel::storageError, &app, [](const QString &message) {
         std::fprintf(stderr, "Vela storage error: %s\n", qPrintable(message));
     });
+    QObject::connect(&accountManager, &AccountManager::lastErrorChanged, &app, [&accountManager]() {
+        if (!accountManager.lastError().isEmpty()) {
+            std::fprintf(stderr, "Vela account error: %s\n", qPrintable(accountManager.lastError()));
+        }
+    });
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("mailbox"), &mailbox);
+    engine.rootContext()->setContextProperty(QStringLiteral("accountManager"), &accountManager);
     QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine,
                      [](const QList<QQmlError> &warnings) {
         for (const QQmlError &warning : warnings) {

@@ -7,10 +7,11 @@ reader, search, starring and composing.
 ## Build
 
 Supported toolchain: CMake 3.21 or newer, Qt 6.8 up to (but not including) Qt 7,
-and a C++20 compiler (GCC 11+ or Clang 14+). Install Qt Core, Gui, Quick, Quick Controls 2 and Sql development packages;
-Qt Test is also needed when building tests. On Arch/CachyOS these are provided
-by `base-devel`, `cmake`, `qt6-base` and `qt6-declarative`. The initial project
-build was verified with Qt 6.12.1, GCC 16.2.1 and CMake 4.5.1.
+and a C++20 compiler (GCC 11+ or Clang 14+). Install Qt Core, Gui, NetworkAuth, Quick, Quick Controls 2 and Sql development
+packages, plus libsecret; Qt Test is also needed when building tests. On
+Arch/CachyOS these are provided by `base-devel`, `cmake`, `libsecret`,
+`qt6-base` and `qt6-declarative`. The initial project build was verified with
+Qt 6.12.1, GCC 16.2.1 and CMake 4.5.1.
 
 ```sh
 cmake --preset release
@@ -47,14 +48,25 @@ alone.
 ## Current functionality
 
 The app seeds a local SQLite mail cache with sample messages on first launch.
-Read/star state and locally composed Sent items survive restarts. This is
-device-local data only: compose does not contact a mail server, and the sample
-messages are not real account mail. The cache currently has no retention/purge
-UI, and its content is not encrypted.
+Read/star state and locally composed Sent items survive restarts. Account
+metadata and multiple PurelyMail sender identities are also stored locally.
+Gmail can be authorized with a desktop OAuth client using browser-based PKCE;
+Vela verifies the Google-reported verified email address matches the account
+before saving a refresh token. Refresh tokens are kept in the desktop Secret
+Service keyring and never in SQLite. The non-secret Gmail OAuth client ID is
+persisted with the account so future token refresh can reuse it. Gmail and
+PurelyMail message synchronization, server-side sending,
+PurelyMail IMAP/SMTP credentials, background sync, tray lifecycle and desktop
+notifications are not connected yet. The sample messages are not real account
+mail, and the cache currently has no retention/purge UI or encryption.
 
-There is not yet a provider connection, credential storage, background sync,
-tray lifecycle or desktop notification. No account credentials are needed to
-build or explore the current milestone.
+Account credentials are not needed to build or explore Vela. Gmail
+authorization requires a Google OAuth desktop client ID and an available
+Secret Service implementation (for example GNOME Keyring or KDE Wallet).
+Removing an account removes its local settings and Gmail refresh token, but
+never deletes server mail. There is currently no synchronized account cache;
+when that exists, account removal will preserve cached messages until the user
+separately purges them through cache management.
 
 The interface follows the active system palette by default. Use the appearance
 control in the top bar to switch to a light palette or the optional Catppuccin

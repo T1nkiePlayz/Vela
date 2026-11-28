@@ -1,7 +1,9 @@
 #include "mailstore.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QSet>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QUuid>
@@ -30,6 +32,25 @@ void bindMessage(QSqlQuery &query, const QVariantMap &message, int sortOrder)
     query.bindValue(QStringLiteral(":unread"), message.value(QStringLiteral("unread")).toBool());
     query.bindValue(QStringLiteral(":starred"), message.value(QStringLiteral("starred")).toBool());
     query.bindValue(QStringLiteral(":sort_order"), sortOrder);
+}
+
+QString providerName(MailProvider provider)
+{
+    switch (provider) {
+    case MailProvider::Gmail:
+        return QStringLiteral("gmail");
+    case MailProvider::PurelyMail:
+        return QStringLiteral("purelymail");
+    }
+    return {};
+}
+
+bool accountError(QString *error, const QString &message)
+{
+    if (error) {
+        *error = message;
+    }
+    return false;
 }
 
 } // namespace
@@ -190,6 +211,204 @@ bool MailStore::saveMessage(const QVariantMap &message, int sortOrder, QString *
     return true;
 }
 
+bool MailStore::loadAccounts(QList<MailAccount> *accounts, QString *error) const
+{
+    if (!m_database.isOpen() || !accounts) {
+        return accountError(error, QStringLiteral("The local mail database is not ready."));
+    }
+
+    QSqlQuery query(m_database);
+    if (!query.exec(QStringLiteral(
+            "SELECT id, provider, email, display_name, oauth_client_id, enabled, created_at "
+            "FROM accounts ORDER BY created_at, id"))) {
+        assignError(error, QStringLiteral("Cannot read mail accounts"), query.lastError());
+        return false;
+    }
+
+    QList<MailAccount> loadedAccounts;
+    while (query.next()) {
+        MailAccount account;
+        account.id = query.value(0).toString();
+        const QString provider = query.value(1).toString();
+        if (provider == QStringLiteral("gmail")) {
+            account.provider = MailProvider::Gmail;
+        } else if (provider == QStringLiteral("purelymail")) {
+            account.provider = MailProvider::PurelyMail;
+        } else {
+            return accountError(error, QStringLiteral("The mail database contains an unsupported account provider."));
+        }
+        account.email = query.value(2).toString();
+        account.displayName = query.value(3).toString();
+        account.oauthClientId = query.value(4).toString();
+        account.enabled = query.value(5).toBool();
+        account.createdAt = query.value(6).toString();
+
+        QSqlQuery identities(m_database);
+        identities.prepare(QStringLiteral(
+            "SELECT email, is_default FROM account_identities "
+            "WHERE account_id = :account_id ORDER BY position"));
+        identities.bindValue(QStringLiteral(":account_id"), account.id);
+        if (!identities.exec()) {
+            assignError(error, QStringLiteral("Cannot read sender identities"), identities.lastError());
+            return false;
+        }
+        while (identities.next()) {
+            const QString identity = identities.value(0).toString();
+            account.fromIdentities.append(identity);
+            if (identities.value(1).toBool()) {
+                account.defaultFrom = identity;
+            }
+        }
+        loadedAccounts.append(account);
+    }
+
+    *accounts = loadedAccounts;
+    return true;
+}
+
+bool MailStore::saveAccount(const MailAccount &account, QString *error)
+{
+    if (!m_database.isOpen()) {
+        return accountError(error, QStringLiteral("The local mail database is not open."));
+    }
+    const QString provider = providerName(account.provider);
+    const QString accountId = account.id.trimmed();
+    const QString email = account.email.trimmed();
+    if (accountId.isEmpty() || provider.isEmpty() || email.isEmpty()) {
+        return accountError(error, QStringLiteral("An account ID, supported provider, and email address are required."));
+    }
+
+    QStringList identities;
+    QSet<QString> seenIdentities;
+    for (const QString &identity : account.fromIdentities) {
+        const QString normalized = identity.trimmed();
+        if (normalized.isEmpty()) {
+            continue;
+        }
+        const QString key = normalized.toCaseFolded();
+        if (!seenIdentities.contains(key)) {
+            seenIdentities.insert(key);
+            identities.append(normalized);
+        }
+    }
+    if (!seenIdentities.contains(email.toCaseFolded())) {
+        identities.prepend(email);
+        seenIdentities.insert(email.toCaseFolded());
+    }
+    const QString defaultFrom = account.defaultFrom.trimmed().isEmpty()
+                                    ? email
+                                    : account.defaultFrom.trimmed();
+    if (!seenIdentities.contains(defaultFrom.toCaseFolded())) {
+        return accountError(error, QStringLiteral("The default sender must be one of this account's configured identities."));
+    }
+
+    if (!m_database.transaction()) {
+        assignError(error, QStringLiteral("Cannot start account transaction"), m_database.lastError());
+        return false;
+    }
+    QSqlQuery save(m_database);
+    save.prepare(QStringLiteral(
+        "INSERT INTO accounts (id, provider, email, display_name, oauth_client_id, enabled, created_at) "
+        "VALUES (:id, :provider, :email, :display_name, :oauth_client_id, :enabled, :created_at) "
+        "ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, email=excluded.email, "
+        "display_name=excluded.display_name, oauth_client_id=excluded.oauth_client_id, "
+        "enabled=excluded.enabled"));
+    save.bindValue(QStringLiteral(":id"), accountId);
+    save.bindValue(QStringLiteral(":provider"), provider);
+    save.bindValue(QStringLiteral(":email"), email);
+    const QString displayName = account.displayName.trimmed();
+    save.bindValue(QStringLiteral(":display_name"),
+                   displayName.isNull() ? QStringLiteral("") : displayName);
+    const QString oauthClientId = account.provider == MailProvider::Gmail
+                                      ? account.oauthClientId.trimmed()
+                                      : QStringLiteral("");
+    save.bindValue(QStringLiteral(":oauth_client_id"),
+                   oauthClientId.isNull() ? QStringLiteral("") : oauthClientId);
+    save.bindValue(QStringLiteral(":enabled"), account.enabled);
+    save.bindValue(QStringLiteral(":created_at"),
+                   account.createdAt.isEmpty()
+                       ? QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)
+                       : account.createdAt);
+    if (!save.exec()) {
+        assignError(error, QStringLiteral("Cannot save mail account"), save.lastError());
+        m_database.rollback();
+        return false;
+    }
+
+    QSqlQuery removeIdentities(m_database);
+    removeIdentities.prepare(QStringLiteral("DELETE FROM account_identities WHERE account_id = :account_id"));
+    removeIdentities.bindValue(QStringLiteral(":account_id"), accountId);
+    if (!removeIdentities.exec()) {
+        assignError(error, QStringLiteral("Cannot update sender identities"), removeIdentities.lastError());
+        m_database.rollback();
+        return false;
+    }
+
+    QSqlQuery saveIdentity(m_database);
+    saveIdentity.prepare(QStringLiteral(
+        "INSERT INTO account_identities (account_id, email, is_default, position) "
+        "VALUES (:account_id, :email, :is_default, :position)"));
+    for (qsizetype i = 0; i < identities.size(); ++i) {
+        const QString identity = identities.at(i);
+        saveIdentity.bindValue(QStringLiteral(":account_id"), accountId);
+        saveIdentity.bindValue(QStringLiteral(":email"), identity);
+        saveIdentity.bindValue(QStringLiteral(":is_default"),
+                                identity.compare(defaultFrom, Qt::CaseInsensitive) == 0);
+        saveIdentity.bindValue(QStringLiteral(":position"), static_cast<int>(i));
+        if (!saveIdentity.exec()) {
+            assignError(error, QStringLiteral("Cannot save sender identity"), saveIdentity.lastError());
+            m_database.rollback();
+            return false;
+        }
+    }
+    if (!m_database.commit()) {
+        assignError(error, QStringLiteral("Cannot commit account transaction"), m_database.lastError());
+        m_database.rollback();
+        return false;
+    }
+    return true;
+}
+
+bool MailStore::removeAccount(const QString &accountId, QString *error)
+{
+    if (!m_database.isOpen() || accountId.trimmed().isEmpty()) {
+        return accountError(error, QStringLiteral("A valid account ID and open mail database are required."));
+    }
+    if (!m_database.transaction()) {
+        assignError(error, QStringLiteral("Cannot start account removal transaction"), m_database.lastError());
+        return false;
+    }
+
+    QSqlQuery removeIdentities(m_database);
+    removeIdentities.prepare(QStringLiteral("DELETE FROM account_identities WHERE account_id = :account_id"));
+    removeIdentities.bindValue(QStringLiteral(":account_id"), accountId);
+    if (!removeIdentities.exec()) {
+        assignError(error, QStringLiteral("Cannot remove sender identities"), removeIdentities.lastError());
+        m_database.rollback();
+        return false;
+    }
+
+    QSqlQuery remove(m_database);
+    remove.prepare(QStringLiteral("DELETE FROM accounts WHERE id = :account_id"));
+    remove.bindValue(QStringLiteral(":account_id"), accountId);
+    if (!remove.exec()) {
+        assignError(error, QStringLiteral("Cannot remove mail account"), remove.lastError());
+        m_database.rollback();
+        return false;
+    }
+    if (remove.numRowsAffected() == 0) {
+        accountError(error, QStringLiteral("The mail account does not exist."));
+        m_database.rollback();
+        return false;
+    }
+    if (!m_database.commit()) {
+        assignError(error, QStringLiteral("Cannot commit account removal"), m_database.lastError());
+        m_database.rollback();
+        return false;
+    }
+    return true;
+}
+
 bool MailStore::initializeSchema(QString *error)
 {
     QSqlQuery versionQuery(m_database);
@@ -198,50 +417,108 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 1) {
+    if (version > 3) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
         return false;
     }
-    if (version == 1) {
-        return true;
-    }
-
-    if (!m_database.transaction()) {
-        assignError(error, QStringLiteral("Cannot start mail database migration"), m_database.lastError());
-        return false;
-    }
-    QSqlQuery schema(m_database);
-    const QStringList statements{
-        QStringLiteral(
-            "CREATE TABLE messages ("
-            "id TEXT PRIMARY KEY NOT NULL, sender TEXT NOT NULL, address TEXT NOT NULL, "
-            "initials TEXT NOT NULL, subject TEXT NOT NULL, preview TEXT NOT NULL, body TEXT NOT NULL, "
-            "time_label TEXT NOT NULL, folder TEXT NOT NULL, avatar_color TEXT NOT NULL, "
-            "unread INTEGER NOT NULL CHECK(unread IN (0, 1)), "
-            "starred INTEGER NOT NULL CHECK(starred IN (0, 1)), sort_order INTEGER NOT NULL, "
-            "account_id TEXT NOT NULL DEFAULT '', remote_id TEXT NOT NULL DEFAULT '', "
-            "received_at TEXT NOT NULL DEFAULT '')"),
-        QStringLiteral("CREATE INDEX messages_folder_order ON messages(folder, sort_order)"),
-        QStringLiteral(
-            "CREATE TABLE accounts ("
-            "id TEXT PRIMARY KEY NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('gmail', 'purelymail')), "
-            "email TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1 "
-            "CHECK(enabled IN (0, 1)), created_at TEXT NOT NULL, UNIQUE(provider, email))"),
-        QStringLiteral("PRAGMA user_version=1")
-    };
-    for (const QString &statement : statements) {
-        if (!schema.exec(statement)) {
-            assignError(error, QStringLiteral("Cannot create or migrate mail database"), schema.lastError());
+    if (version == 0) {
+        if (!m_database.transaction()) {
+            assignError(error, QStringLiteral("Cannot start mail database migration"), m_database.lastError());
+            return false;
+        }
+        QSqlQuery schema(m_database);
+        const QStringList statements{
+            QStringLiteral(
+                "CREATE TABLE messages ("
+                "id TEXT PRIMARY KEY NOT NULL, sender TEXT NOT NULL, address TEXT NOT NULL, "
+                "initials TEXT NOT NULL, subject TEXT NOT NULL, preview TEXT NOT NULL, body TEXT NOT NULL, "
+                "time_label TEXT NOT NULL, folder TEXT NOT NULL, avatar_color TEXT NOT NULL, "
+                "unread INTEGER NOT NULL CHECK(unread IN (0, 1)), "
+                "starred INTEGER NOT NULL CHECK(starred IN (0, 1)), sort_order INTEGER NOT NULL, "
+                "account_id TEXT NOT NULL DEFAULT '', remote_id TEXT NOT NULL DEFAULT '', "
+                "received_at TEXT NOT NULL DEFAULT '')"),
+            QStringLiteral("CREATE INDEX messages_folder_order ON messages(folder, sort_order)"),
+            QStringLiteral(
+                "CREATE TABLE accounts ("
+                "id TEXT PRIMARY KEY NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('gmail', 'purelymail')), "
+                "email TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1 "
+                "CHECK(enabled IN (0, 1)), created_at TEXT NOT NULL, UNIQUE(provider, email))"),
+            QStringLiteral("PRAGMA user_version=1")
+        };
+        for (const QString &statement : statements) {
+            if (!schema.exec(statement)) {
+                assignError(error, QStringLiteral("Cannot create or migrate mail database"), schema.lastError());
+                m_database.rollback();
+                return false;
+            }
+        }
+        if (!m_database.commit()) {
+            assignError(error, QStringLiteral("Cannot commit mail database migration"), m_database.lastError());
             m_database.rollback();
             return false;
         }
     }
-    if (!m_database.commit()) {
-        assignError(error, QStringLiteral("Cannot commit mail database migration"), m_database.lastError());
-        m_database.rollback();
-        return false;
+
+    if (version < 2) {
+        if (!m_database.transaction()) {
+            assignError(error, QStringLiteral("Cannot start sender identity migration"), m_database.lastError());
+            return false;
+        }
+        QSqlQuery schema(m_database);
+        const QStringList statements{
+            QStringLiteral(
+                "CREATE TABLE account_identities ("
+                "account_id TEXT NOT NULL, email TEXT NOT NULL, "
+                "is_default INTEGER NOT NULL CHECK(is_default IN (0, 1)), "
+                "position INTEGER NOT NULL, PRIMARY KEY(account_id, email), "
+                "FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)"),
+            QStringLiteral(
+                "INSERT INTO account_identities (account_id, email, is_default, position) "
+                "SELECT id, email, 1, 0 FROM accounts"),
+            QStringLiteral("PRAGMA user_version=2")
+        };
+        for (const QString &statement : statements) {
+            if (!schema.exec(statement)) {
+                assignError(error, QStringLiteral("Cannot migrate sender identities"), schema.lastError());
+                m_database.rollback();
+                return false;
+            }
+        }
+        if (!m_database.commit()) {
+            assignError(error, QStringLiteral("Cannot commit sender identity migration"), m_database.lastError());
+            m_database.rollback();
+            return false;
+        }
+    }
+
+    if (version < 3) {
+        if (!m_database.transaction()) {
+            assignError(error, QStringLiteral("Cannot start Gmail client configuration migration"),
+                        m_database.lastError());
+            return false;
+        }
+        QSqlQuery schema(m_database);
+        const QStringList statements{
+            QStringLiteral(
+                "ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT NOT NULL DEFAULT ''"),
+            QStringLiteral("PRAGMA user_version=3")
+        };
+        for (const QString &statement : statements) {
+            if (!schema.exec(statement)) {
+                assignError(error, QStringLiteral("Cannot migrate Gmail client configuration"),
+                            schema.lastError());
+                m_database.rollback();
+                return false;
+            }
+        }
+        if (!m_database.commit()) {
+            assignError(error, QStringLiteral("Cannot commit Gmail client configuration migration"),
+                        m_database.lastError());
+            m_database.rollback();
+            return false;
+        }
     }
     return true;
 }

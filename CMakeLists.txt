@@ -10,7 +10,9 @@ set(CMAKE_AUTOUIC ON)
 
 include(CTest)
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2 Sql)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui NetworkAuth Quick QuickControls2 Sql)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SECRET REQUIRED IMPORTED_TARGET libsecret-1)
 if(BUILD_TESTING)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
 endif()
@@ -21,9 +23,17 @@ qt_policy(SET QTP0004 NEW)
 include(GNUInstallDirs)
 
 qt_add_executable(vela
+    src/accountmanager.cpp
+    src/accountmanager.h
     src/main.cpp
     src/app_paths.cpp
     src/app_paths.h
+    src/credentialvault.cpp
+    src/credentialvault.h
+    src/gmailidentityverifier.cpp
+    src/gmailidentityverifier.h
+    src/gmailoauthsession.cpp
+    src/gmailoauthsession.h
     src/mailstore.cpp
     src/mailstore.h
     src/mailmodel.cpp
@@ -40,9 +50,11 @@ qt_add_qml_module(vela
 target_link_libraries(vela PRIVATE
     Qt6::Core
     Qt6::Gui
+    Qt6::NetworkAuth
     Qt6::Quick
     Qt6::QuickControls2
     Qt6::Sql
+    PkgConfig::SECRET
 )
 target_compile_definitions(vela PRIVATE VELA_VERSION="${PROJECT_VERSION}")
 
@@ -52,16 +64,31 @@ target_compile_options(vela PRIVATE
 
 if(BUILD_TESTING)
     qt_add_executable(tst_mailmodel
+        src/accountmanager.cpp
+        src/accountmanager.h
         tests/tst_mailmodel.cpp
         src/app_paths.cpp
         src/app_paths.h
+        src/credentialvault.cpp
+        src/credentialvault.h
+        src/gmailidentityverifier.cpp
+        src/gmailidentityverifier.h
+        src/gmailoauthsession.cpp
+        src/gmailoauthsession.h
         src/mailstore.cpp
         src/mailstore.h
         src/mailmodel.cpp
         src/mailmodel.h
     )
     target_include_directories(tst_mailmodel PRIVATE src)
-    target_link_libraries(tst_mailmodel PRIVATE Qt6::Core Qt6::Sql Qt6::Test)
+    target_link_libraries(tst_mailmodel PRIVATE
+        Qt6::Core
+        Qt6::Gui
+        Qt6::NetworkAuth
+        Qt6::Sql
+        Qt6::Test
+        PkgConfig::SECRET
+    )
     add_test(NAME mailmodel COMMAND tst_mailmodel)
 endif()
 

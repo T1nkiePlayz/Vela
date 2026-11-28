@@ -7,6 +7,7 @@ ApplicationWindow {
     id: window
 
     property string appearanceMode: "system"
+    property string pendingAccountRemovalId: ""
     readonly property bool darkMode: appearanceMode === "mocha"
                                            || (appearanceMode === "system"
                                                && systemPalette.window.hslLightness < 0.5)
@@ -46,6 +47,17 @@ ApplicationWindow {
         case "drafts": return "Drafts"
         case "all": return "All mail"
         default: return "Inbox"
+        }
+
+        function gmailAuthorizationLabel(status) {
+            switch (status) {
+            case "authorized": return "Gmail authorization is stored in the desktop keyring; sync is not connected."
+            case "authorizing": return "Waiting for Google account verification…"
+            case "checking": return "Checking authorization in the desktop keyring…"
+            case "not-authorized": return "Not authorized; live sync is not connected."
+            case "unavailable": return "The desktop keyring could not be checked; authorization status is unknown."
+            default: return "Authorization status has not been checked."
+            }
         }
     }
 
@@ -188,23 +200,34 @@ ApplicationWindow {
 
                 Item { Layout.preferredHeight: 28 }
 
-                Text {
+                RowLayout {
+                    Layout.fillWidth: true
                     Layout.leftMargin: 10
-                    text: "ACCOUNTS"
-                    color: muted
-                    font.pixelSize: 10
-                    font.weight: Font.Bold
-                    font.letterSpacing: 1.5
+                    Text {
+                        text: "ACCOUNTS"
+                        color: muted
+                        font.pixelSize: 10
+                        font.weight: Font.Bold
+                        font.letterSpacing: 1.5
+                        Layout.fillWidth: true
+                    }
+                    ToolButton {
+                        text: "+"
+                        implicitWidth: 28
+                        implicitHeight: 28
+                        font.pixelSize: 18
+                        palette.buttonText: muted
+                        Accessible.name: "Manage accounts"
+                        ToolTip.visible: hovered
+                        ToolTip.text: "Manage accounts"
+                        onClicked: accountDialog.open()
+                    }
                 }
 
                 Item { Layout.preferredHeight: 11 }
 
                 Repeater {
-                    model: [
-                        { initials: "P", name: "Gmail · Personal", address: "personal@example.test", tint: "#edb990" },
-                        { initials: "W", name: "Gmail · Work", address: "work@example.test", tint: "#8a9dd0" },
-                        { initials: "S", name: "PurelyMail · Studio", address: "support@example.test", tint: "#8bb7a5" }
-                    ]
+                    model: accountManager.accounts
 
                     delegate: RowLayout {
                         required property var modelData
@@ -216,11 +239,11 @@ ApplicationWindow {
                             width: 30
                             height: 30
                             radius: 10
-                            color: modelData.tint
+                            color: modelData.provider === "gmail" ? "#edb990" : "#8bb7a5"
 
                             Text {
                                 anchors.centerIn: parent
-                                text: modelData.initials
+                                text: modelData.provider === "gmail" ? "G" : "P"
                                 color: "white"
                                 font.pixelSize: 12
                                 font.weight: Font.DemiBold
@@ -231,13 +254,18 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             spacing: 2
                             Text {
-                                text: modelData.name
+                                text: modelData.displayName || modelData.email
                                 color: secondaryText
                                 font.pixelSize: 12
                                 font.weight: Font.Medium
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
                             }
                             Text {
-                                text: modelData.address
+                                text: (modelData.provider === "gmail" ? "Gmail" : "PurelyMail")
+                                      + (modelData.provider === "purelymail"
+                                         ? " · " + modelData.fromIdentities.length + " sender identities"
+                                         : "")
                                 color: muted
                                 font.pixelSize: 10
                                 elide: Text.ElideRight
@@ -249,9 +277,17 @@ ApplicationWindow {
                             width: 7
                             height: 7
                             radius: 4
-                            color: muted
+                            color: modelData.authorized ? "#a6e3a1" : muted
                         }
                     }
+                }
+
+                Text {
+                    visible: accountManager.accounts.length === 0
+                    Layout.leftMargin: 10
+                    text: "No accounts configured"
+                    color: muted
+                    font.pixelSize: 11
                 }
 
                 Item { Layout.fillHeight: true }
@@ -278,14 +314,14 @@ ApplicationWindow {
                                 color: "#9b87ed"
                             }
                             Text {
-                                text: "Preview mode"
+                                text: "Local preview"
                                 color: darkMode ? "#cba6f7" : "#53458f"
                                 font.pixelSize: 11
                                 font.weight: Font.DemiBold
                             }
                         }
                         Text {
-                            text: "Sample messages only. Connect an account in a future build."
+                            text: "Sample messages only. Live sync is not connected yet."
                             color: muted
                             font.pixelSize: 10
                             wrapMode: Text.WordWrap
@@ -351,7 +387,7 @@ ApplicationWindow {
                         Item { Layout.fillWidth: true }
 
                         Text {
-                            text: "Preview data"
+                            text: "Sample mailbox"
                             color: muted
                             font.pixelSize: 11
                         }
@@ -908,6 +944,348 @@ ApplicationWindow {
                         composeTo.clear()
                         composeSubject.clear()
                         composeBody.clear()
+                    }
+                }
+
+                Dialog {
+                    id: accountDialog
+                    modal: true
+                    anchors.centerIn: Overlay.overlay
+                    width: Math.min(680, window.width - 40)
+                    height: Math.min(700, window.height - 50)
+                    padding: 18
+                    title: "Accounts"
+                    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                    onOpened: accountManager.refreshAuthorizationStatus()
+                    background: Rectangle {
+                        radius: 17
+                        color: surface
+                        border.width: 1
+                        border.color: line
+                    }
+
+                    contentItem: ScrollView {
+                        clip: true
+                        contentWidth: availableWidth
+
+                        ColumnLayout {
+                            width: accountDialog.width - 40
+                            spacing: 14
+
+                            Text {
+                                text: "Account setup"
+                                color: ink
+                                font.pixelSize: 19
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Gmail authorization stores its refresh token in your desktop keyring. PurelyMail accounts and sender identities are saved locally; IMAP/SMTP sync is not connected yet."
+                                color: muted
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                visible: accountManager.lastError.length > 0
+                                text: accountManager.lastError
+                                color: "#f38ba8"
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                            }
+
+                            Repeater {
+                                model: accountManager.accounts
+
+                                delegate: Rectangle {
+                                    id: accountCard
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    implicitHeight: details.implicitHeight + 24
+                                    radius: 12
+                                    color: inputSurface
+
+                                    ColumnLayout {
+                                        id: details
+                                        anchors.fill: parent
+                                        anchors.margins: 12
+                                        spacing: 8
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: accountCard.modelData.displayName
+                                                      ? accountCard.modelData.displayName + " · " + accountCard.modelData.email
+                                                      : accountCard.modelData.email
+                                                color: ink
+                                                font.pixelSize: 12
+                                                font.weight: Font.DemiBold
+                                                elide: Text.ElideRight
+                                            }
+                                            Button {
+                                                text: "Remove"
+                                                flat: true
+                                                palette.buttonText: "#f38ba8"
+                                                enabled: accountCard.modelData.authorizationStatus !== "authorizing"
+                                                onClicked: {
+                                                    window.pendingAccountRemovalId = accountCard.modelData.id
+                                                    removeAccountDialog.open()
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: accountCard.modelData.provider === "gmail"
+                                                  ? window.gmailAuthorizationLabel(
+                                                        accountCard.modelData.authorizationStatus)
+                                                  : "Local setup only; IMAP/SMTP sync is not connected."
+                                            color: muted
+                                            font.pixelSize: 10
+                                            wrapMode: Text.WordWrap
+                                        }
+
+                                        RowLayout {
+                                            visible: accountCard.modelData.provider === "gmail"
+                                            Layout.fillWidth: true
+                                            TextField {
+                                                id: gmailClientId
+                                                Layout.fillWidth: true
+                                                text: accountCard.modelData.oauthClientId
+                                                placeholderText: "Google OAuth desktop client ID"
+                                                background: Rectangle {
+                                                    radius: 8
+                                                    color: surface
+                                                    border.color: line
+                                                    border.width: 1
+                                                }
+                                                color: ink
+                                                font.pixelSize: 11
+                                                selectByMouse: true
+                                            }
+                                            Button {
+                                                text: "Authorize"
+                                                enabled: gmailClientId.text.trim().length > 0
+                                                onClicked: accountManager.authorizeGmail(
+                                                               accountCard.modelData.id, gmailClientId.text.trim())
+                                            }
+                                            Button {
+                                                visible: accountCard.modelData.authorizationStatus === "authorizing"
+                                                text: "Cancel"
+                                                onClicked: accountManager.cancelGmailAuthorization(
+                                                               accountCard.modelData.id)
+                                            }
+                                        }
+
+                                        ColumnLayout {
+                                            visible: accountCard.modelData.provider === "purelymail"
+                                            Layout.fillWidth: true
+                                            spacing: 6
+
+                                            Text {
+                                                text: "From identities"
+                                                color: secondaryText
+                                                font.pixelSize: 10
+                                                font.weight: Font.DemiBold
+                                            }
+
+                                            Repeater {
+                                                model: accountCard.modelData.fromIdentities
+                                                delegate: RowLayout {
+                                                    required property string modelData
+                                                    Layout.fillWidth: true
+                                                    Text {
+                                                        Layout.fillWidth: true
+                                                        text: modelData === accountCard.modelData.defaultFrom
+                                                              ? modelData + " · default"
+                                                              : modelData
+                                                        color: secondaryText
+                                                        font.pixelSize: 10
+                                                    }
+                                                    Button {
+                                                        visible: modelData !== accountCard.modelData.defaultFrom
+                                                        text: "Make default"
+                                                        flat: true
+                                                        onClicked: accountManager.setDefaultFrom(
+                                                                       accountCard.modelData.id, modelData)
+                                                    }
+                                                    Button {
+                                                        visible: modelData.toLowerCase()
+                                                                 !== accountCard.modelData.email.toLowerCase()
+                                                        text: "Remove"
+                                                        flat: true
+                                                        palette.buttonText: muted
+                                                        onClicked: accountManager.removeSenderIdentity(
+                                                                       accountCard.modelData.id, modelData)
+                                                    }
+                                                }
+                                            }
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                TextField {
+                                                    id: senderIdentityField
+                                                    Layout.fillWidth: true
+                                                    placeholderText: "Additional sender address"
+                                                    background: Rectangle {
+                                                        radius: 8
+                                                        color: surface
+                                                        border.color: line
+                                                        border.width: 1
+                                                    }
+                                                    color: ink
+                                                    font.pixelSize: 11
+                                                    inputMethodHints: Qt.ImhEmailCharactersOnly
+                                                }
+                                                Button {
+                                                    text: "Add identity"
+                                                    enabled: senderIdentityField.text.trim().length > 0
+                                                    onClicked: {
+                                                        if (accountManager.addSenderIdentity(
+                                                                    accountCard.modelData.id,
+                                                                    senderIdentityField.text.trim()))
+                                                            senderIdentityField.clear()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: addAccountForm.implicitHeight + 24
+                                radius: 12
+                                color: inputSurface
+
+                                ColumnLayout {
+                                    id: addAccountForm
+                                    anchors.fill: parent
+                                    anchors.margins: 12
+                                    spacing: 8
+                                    Text {
+                                        text: "Add account"
+                                        color: ink
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
+                                    }
+                                    ComboBox {
+                                        id: providerChoice
+                                        Layout.fillWidth: true
+                                        model: ["Gmail", "PurelyMail"]
+                                    }
+                                    TextField {
+                                        id: accountEmail
+                                        Layout.fillWidth: true
+                                        placeholderText: "Account email address"
+                                        background: Rectangle {
+                                            radius: 8
+                                            color: surface
+                                            border.color: line
+                                            border.width: 1
+                                        }
+                                        color: ink
+                                        font.pixelSize: 11
+                                        inputMethodHints: Qt.ImhEmailCharactersOnly
+                                    }
+                                    TextField {
+                                        id: accountDisplayName
+                                        Layout.fillWidth: true
+                                        placeholderText: "Display name (optional)"
+                                        background: Rectangle {
+                                            radius: 8
+                                            color: surface
+                                            border.color: line
+                                            border.width: 1
+                                        }
+                                        color: ink
+                                        font.pixelSize: 11
+                                    }
+                                    TextField {
+                                        id: newAccountClientId
+                                        visible: providerChoice.currentIndex === 0
+                                        Layout.fillWidth: true
+                                        placeholderText: "Google OAuth desktop client ID"
+                                        background: Rectangle {
+                                            radius: 8
+                                            color: surface
+                                            border.color: line
+                                            border.width: 1
+                                        }
+                                        color: ink
+                                        font.pixelSize: 11
+                                        selectByMouse: true
+                                    }
+                                    Button {
+                                        text: "Save account"
+                                        enabled: accountEmail.text.trim().length > 0
+                                        onClicked: {
+                                            const provider = providerChoice.currentIndex === 0 ? "gmail" : "purelymail"
+                                            const accountId = accountManager.addAccount(
+                                                        provider, accountEmail.text.trim(),
+                                                        accountDisplayName.text.trim(),
+                                                        newAccountClientId.text.trim())
+                                            if (accountId.length > 0) {
+                                                accountEmail.clear()
+                                                accountDisplayName.clear()
+                                                if (provider === "gmail" && newAccountClientId.text.trim().length > 0)
+                                                    accountManager.authorizeGmail(accountId, newAccountClientId.text.trim())
+                                            }
+                                        }
+
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Dialog {
+                        id: removeAccountDialog
+                        modal: true
+                        anchors.centerIn: Overlay.overlay
+                        width: Math.min(420, window.width - 40)
+                        title: "Remove account?"
+                        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                        background: Rectangle {
+                            radius: 15
+                            color: surface
+                            border.width: 1
+                            border.color: line
+                        }
+                        contentItem: ColumnLayout {
+                            spacing: 12
+                            Text {
+                                Layout.fillWidth: true
+                                text: "This removes the account settings from Vela and removes its saved Gmail refresh token from your desktop keyring. It does not delete any mail from the provider."
+                                color: ink
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "No synced account mail is currently cached. When sync is added, removing an account will preserve its local cached messages; use cache management separately to purge them."
+                                color: muted
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                            }
+                            RowLayout {
+                                Layout.alignment: Qt.AlignRight
+                                Button {
+                                    text: "Keep account"
+                                    onClicked: removeAccountDialog.close()
+                                }
+                                Button {
+                                    text: "Remove account"
+                                    palette.buttonText: "#f38ba8"
+                                    onClicked: {
+                                        accountManager.removeAccount(window.pendingAccountRemovalId)
+                                        window.pendingAccountRemovalId = ""
+                                        removeAccountDialog.close()
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

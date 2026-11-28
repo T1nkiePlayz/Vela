@@ -1,5 +1,7 @@
 #pragma once
 
+#include "mailaccount.h"
+
 #include <QList>
 #include <QSqlDatabase>
 #include <QString>
@@ -18,6 +20,9 @@ public:
     bool loadMessages(QList<QVariantMap> *messages, QString *error = nullptr) const;
     bool saveMessages(const QList<QVariantMap> &messages, QString *error = nullptr);
     bool saveMessage(const QVariantMap &message, int sortOrder, QString *error = nullptr);
+    bool loadAccounts(QList<MailAccount> *accounts, QString *error = nullptr) const;
+    bool saveAccount(const MailAccount &account, QString *error = nullptr);
+    bool removeAccount(const QString &accountId, QString *error = nullptr);
 
 private:
     bool initializeSchema(QString *error);
