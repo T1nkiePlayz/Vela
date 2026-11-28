@@ -8,6 +8,7 @@
 #include "syncclient.h"
 #include "syncmanager.h"
 #include "mimebuilder.h"
+#include "mimeparser.h"
 #include "smtpclient.h"
 
 #include <QDesktopServices>
@@ -397,6 +398,16 @@ private:
             const QByteArray uidNext = QByteArray::number(m_uidNext);
             socket->write("* 3 EXISTS\r\n* OK [UIDVALIDITY 321] valid\r\n* OK [UIDNEXT "
                           + uidNext + "] next\r\n" + tag + " OK selected\r\n");
+        } else if (command == "UID" && arguments.toUpper().contains("BODY.PEEK[]")) {
+            const QByteArray message =
+                "From: a@example.test\r\nSubject: s\r\nMIME-Version: 1.0\r\n"
+                "Content-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n"
+                "--b1\r\nContent-Type: text/plain; charset=iso-8859-1\r\n"
+                "Content-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9 plain\r\n"
+                "--b1\r\nContent-Type: text/html\r\n\r\n<b>html</b>\r\n--b1--\r\n";
+            socket->write("* 1 FETCH (UID " + arguments.split(' ').value(1) + " BODY[]<0> {"
+                          + QByteArray::number(message.size()) + "}\r\n" + message + ")\r\n"
+                          + tag + " OK fetch completed\r\n");
         } else if (command == "UID" && arguments.toUpper().startsWith("FETCH")) {
             const QList<QByteArray> bounds = arguments.split(' ').value(1).split(':');
             const quint64 start = bounds.value(0).toULongLong();
@@ -1193,6 +1204,34 @@ private slots:
             PurelyMailImapClient(insecure).sync(account, QStringLiteral("fixture-password"), {});
         QVERIFY(!insecureBatch.succeeded);
         QVERIFY(insecureBatch.error.contains(QStringLiteral("TLS")));
+    }
+
+    void mimeParserExtractsTextAndPurelyMailFetchesFullBody()
+    {
+        const QByteArray html =
+            "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            + QByteArray("<style>x{}</style><p>Hi &amp; bye</p><script>evil()</script><p>two</p>").toBase64();
+        QCOMPARE(MimeParser::plainTextBody(html), QStringLiteral("Hi & bye\ntwo"));
+        QCOMPARE(MimeParser::decodeQuotedPrintable("a=3Db=\r\nc"), QByteArray("a=bc"));
+
+        MockImapServer server;
+        QVERIFY(server.isListening());
+        PurelyMailSyncEndpoints endpoints;
+        endpoints.imapUrl = server.url();
+        MailAccount account;
+        account.id = QStringLiteral("acct");
+        account.provider = MailProvider::PurelyMail;
+        account.email = QStringLiteral("me@example.test");
+        MailFullBodyResult result;
+        std::atomic_bool finished = false;
+        std::thread worker([&]() {
+            result = PurelyMailImapClient(endpoints).fetchPlainTextBody(
+                account, QStringLiteral("pw"), QStringLiteral("104"));
+            finished.store(true);
+        });
+        QVERIFY(waitForWorker(finished, worker));
+        QVERIFY2(result.succeeded, qPrintable(result.error));
+        QCOMPARE(result.plainText, QStringLiteral("Café plain"));
     }
 
     void mimeBuilderEncodesAndRejectsInjection()

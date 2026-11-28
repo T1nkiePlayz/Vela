@@ -3,6 +3,7 @@
 #include "credentialvault.h"
 #include "imapconnection.h"
 #include "mimebuilder.h"
+#include "mimeparser.h"
 #include "smtpclient.h"
 
 #include <QDateTime>
@@ -1163,4 +1164,64 @@ MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
     batch.succeeded = true;
     imap.logout();
     return batch;
+}
+
+MailFullBodyResult PurelyMailImapClient::fetchPlainTextBody(const MailAccount &account,
+                                                            const QString &password,
+                                                            const QString &remoteId,
+                                                            SyncCancellationToken cancellation) const
+{
+    MailFullBodyResult result;
+    bool uidValid = false;
+    const quint64 uid = remoteId.toULongLong(&uidValid);
+    if (!validAccount(account, MailProvider::PurelyMail, password, &result.error)) {
+        return result;
+    }
+    if (!uidValid || uid == 0) {
+        result.error = QStringLiteral("This message has no valid IMAP UID.");
+        return result;
+    }
+    if (!isSafeImapEndpoint(m_endpoints.imapUrl)) {
+        result.error = QStringLiteral("PurelyMail IMAP must use TLS; plaintext IMAP is allowed only on loopback.");
+        return result;
+    }
+    ImapConnection imap(kMaximumJobDurationMs, cancellation);
+    if (!imap.open(m_endpoints.imapUrl, &result.error)) {
+        return result;
+    }
+    const QList<ImapConnection::Reply> replies = imap.login(
+        account.email, password,
+        {QByteArrayLiteral("EXAMINE INBOX"),
+         QByteArrayLiteral("UID FETCH ") + QByteArray::number(uid)
+             + QByteArrayLiteral(" (UID BODY.PEEK[]<0.524288>)")});
+    imap.logout();
+    if (replies.isEmpty() || !replies.first().error.isEmpty() || !replies.first().ok) {
+        result.error = replies.isEmpty() || replies.first().error.isEmpty()
+            ? QStringLiteral("PurelyMail rejected the IMAP login.") : replies.first().error;
+        return result;
+    }
+    if (replies.size() < 3 || !replies.at(2).error.isEmpty() || !replies.at(2).ok) {
+        result.error = replies.size() >= 3 && !replies.at(2).error.isEmpty()
+            ? replies.at(2).error : QStringLiteral("PurelyMail could not fetch this message.");
+        return result;
+    }
+    QByteArray raw;
+    for (const QByteArray &response : replies.at(2).untagged) {
+        QList<QByteArray> prefixes;
+        const QList<QByteArray> literals = imapLiterals(response, &prefixes);
+        if (!literals.isEmpty()) {
+            raw = literals.first();
+            break;
+        }
+    }
+    if (raw.isEmpty()) {
+        result.error = QStringLiteral("The message no longer exists on the server.");
+        return result;
+    }
+    result.plainText = MimeParser::plainTextBody(raw);
+    if (result.plainText.isEmpty()) {
+        result.plainText = QStringLiteral("This message has no readable text content.");
+    }
+    result.succeeded = true;
+    return result;
 }

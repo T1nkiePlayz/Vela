@@ -109,11 +109,6 @@ void SyncManager::fetchFullBody(const QString &messageId,
         return;
     }
     const MailAccount account = *accountIt;
-    if (account.provider != MailProvider::Gmail) {
-        emit fullBodyFetched(messageId, {},
-                             QStringLiteral("Full-message retrieval is currently available only for Gmail."));
-        return;
-    }
     if (remoteId.trimmed().isEmpty()) {
         emit fullBodyFetched(messageId, {},
                              QStringLiteral("This message has no provider message ID."));
@@ -126,13 +121,22 @@ void SyncManager::fetchFullBody(const QString &messageId,
     CredentialVault *vault = m_credentialVault;
     QPointer<SyncManager> self(this);
     const GmailSyncEndpoints endpoints = m_gmailEndpoints;
+    const PurelyMailSyncEndpoints imapEndpoints = m_purelyMailEndpoints;
     m_workerPool.start(QRunnable::create(
-        [self, vault, account, messageId, remoteId, cachedToken, endpoints, cancellation]() {
+        [self, vault, account, messageId, remoteId, cachedToken, endpoints, imapEndpoints, cancellation]() {
             MailFullBodyResult result;
             QString refreshToken;
             bool found = false;
             QString credentialError;
-            if (cancellation->load(std::memory_order_relaxed)) {
+            if (account.provider == MailProvider::PurelyMail) {
+                if (!vault->load(account.id, CredentialVault::purelyMailPasswordKind(), &refreshToken,
+                                 &found, &credentialError) || !found || refreshToken.isEmpty()) {
+                    result.error = QStringLiteral("PurelyMail password is not available in the desktop keyring.");
+                } else {
+                    result = PurelyMailImapClient(imapEndpoints).fetchPlainTextBody(
+                        account, refreshToken, remoteId, cancellation);
+                }
+            } else if (cancellation->load(std::memory_order_relaxed)) {
                 result.error = QStringLiteral("Message retrieval cancelled because the account is being removed.");
             } else if (!vault->load(account.id, gmailCredentialKind(account), &refreshToken,
                                     &found, &credentialError)

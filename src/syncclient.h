@@ -87,6 +87,11 @@ public:
                        const QString &password,
                        const MailSyncState &state,
                        SyncCancellationToken cancellation = {}) const;
+    // Fetches up to 512 KiB of the raw message by UID and extracts its text.
+    MailFullBodyResult fetchPlainTextBody(const MailAccount &account,
+                                          const QString &password,
+                                          const QString &remoteId,
+                                          SyncCancellationToken cancellation = {}) const;
 
 private:
     PurelyMailSyncEndpoints m_endpoints;
