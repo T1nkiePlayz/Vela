@@ -1,5 +1,6 @@
 #include "htmlsanitizer.h"
 
+#include <QRegularExpression>
 #include <QSet>
 #include <QStringList>
 #include <QUrl>
@@ -83,6 +84,68 @@ QString safeHref(const QString &raw)
         return {};
     }
     return stripped.left(2048);
+}
+
+// Returns a validated CSS colour or an empty string. Only literal forms are
+// accepted (no url(), var(), expression() or anything parenthesised but rgb()).
+QString safeColor(const QString &raw)
+{
+    static const QRegularExpression re(QStringLiteral(
+        "^(#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|[a-zA-Z]{3,20}|rgb\\(\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*\\))$"));
+    const QString v = raw.trimmed();
+    return re.match(v).hasMatch() ? v.toLower() : QString{};
+}
+
+// Rebuilds a style string from an allowlist of harmless declarations.
+QString safeStyle(const QString &raw, bool boxTag)
+{
+    QString out;
+    for (const QString &decl : decodeEntitiesMinimal(raw).left(2000).split(u';', Qt::SkipEmptyParts)) {
+        const qsizetype colon = decl.indexOf(u':');
+        if (colon <= 0) {
+            continue;
+        }
+        const QString prop = decl.left(colon).trimmed().toLower();
+        QString val = decl.mid(colon + 1).trimmed().toLower();
+        val.remove(QStringLiteral("!important"));
+        val = val.trimmed();
+        if (prop == QLatin1String("color")) {
+            const QString c = safeColor(val);
+            if (!c.isEmpty()) {
+                out += QStringLiteral("color:") + c + u';';
+            }
+        } else if (prop == QLatin1String("background-color") || prop == QLatin1String("background")) {
+            const QString c = safeColor(val);
+            if (boxTag && !c.isEmpty()) {
+                out += QStringLiteral("background-color:") + c + u';';
+            }
+        } else if (prop == QLatin1String("font-weight")) {
+            if (val == QLatin1String("bold") || val == QLatin1String("normal") || val == QLatin1String("600")
+                || val == QLatin1String("700") || val == QLatin1String("800") || val == QLatin1String("400")) {
+                out += QStringLiteral("font-weight:") + val + u';';
+            }
+        } else if (prop == QLatin1String("font-style")) {
+            if (val == QLatin1String("italic") || val == QLatin1String("normal")) {
+                out += QStringLiteral("font-style:") + val + u';';
+            }
+        } else if (prop == QLatin1String("text-decoration")) {
+            if (val == QLatin1String("underline") || val == QLatin1String("line-through")
+                || val == QLatin1String("none")) {
+                out += QStringLiteral("text-decoration:") + val + u';';
+            }
+        } else if (prop == QLatin1String("text-align")) {
+            if (val == QLatin1String("left") || val == QLatin1String("right") || val == QLatin1String("center")) {
+                out += QStringLiteral("text-align:") + val + u';';
+            }
+        } else if (prop == QLatin1String("font-size")) {
+            static const QRegularExpression size(QStringLiteral("^(\\d{1,2})(px|pt)$"));
+            const auto m = size.match(val);
+            if (m.hasMatch() && m.captured(1).toInt() >= 8 && m.captured(1).toInt() <= 48) {
+                out += QStringLiteral("font-size:") + val + u';';
+            }
+        }
+    }
+    return out;
 }
 
 bool isNameChar(QChar c) { return c.isLetterOrNumber() || c == u'-' || c == u':' || c == u'_'; }
@@ -175,6 +238,10 @@ Result sanitizeImpl(const QString &input, bool allowImages)
         QString href;
         QString imgSrc;
         QString imgSize;
+        QString rawStyle;
+        QString attrColor;
+        QString attrBg;
+        QString attrAlign;
         bool selfClose = false;
         while (j < n && in.at(j) != u'>') {
             if (in.at(j).isSpace()) {
@@ -212,6 +279,18 @@ Result sanitizeImpl(const QString &input, bool allowImages)
                         ++j;
                     }
                     value = in.mid(vs, j - vs);
+                }
+            }
+            if (attr == QLatin1String("style")) {
+                rawStyle = value;
+            } else if (attr == QLatin1String("color") && name == QLatin1String("font")) {
+                attrColor = safeColor(value);
+            } else if (attr == QLatin1String("bgcolor")) {
+                attrBg = safeColor(value);
+            } else if (attr == QLatin1String("align")) {
+                const QString a = value.trimmed().toLower();
+                if (a == QLatin1String("left") || a == QLatin1String("right") || a == QLatin1String("center")) {
+                    attrAlign = a;
                 }
             }
             if (name == QLatin1String("a") && attr == QLatin1String("href")) {
@@ -278,11 +357,27 @@ Result sanitizeImpl(const QString &input, bool allowImages)
         if (stack.size() >= kMaxDepth) {
             continue;
         }
+        const bool box = name == QLatin1String("td") || name == QLatin1String("th")
+            || name == QLatin1String("table") || name == QLatin1String("div") || name == QLatin1String("p")
+            || name == QLatin1String("span");
+        QString style = safeStyle(rawStyle, box);
+        if (!attrColor.isEmpty()) {
+            style += QStringLiteral("color:") + attrColor + u';';
+        }
+        if (box && !attrBg.isEmpty()) {
+            style += QStringLiteral("background-color:") + attrBg + u';';
+        }
+        if (!attrAlign.isEmpty()) {
+            style += QStringLiteral("text-align:") + attrAlign + u';';
+        }
+        const QString styleAttr = style.isEmpty() ? QString{}
+                                                  : QStringLiteral(" style=\"") + style + QLatin1Char('"');
         if (name == QLatin1String("a")) {
-            out += href.isEmpty() ? QStringLiteral("<a>")
-                                  : QStringLiteral("<a href=\"") + escape(href) + QStringLiteral("\">");
+            out += href.isEmpty() ? QStringLiteral("<a") + styleAttr + u'>'
+                                  : QStringLiteral("<a href=\"") + escape(href) + QLatin1Char('"') + styleAttr
+                                        + u'>';
         } else {
-            out += QLatin1Char('<') + name + u'>';
+            out += QLatin1Char('<') + name + styleAttr + u'>';
         }
         stack << name;
     }

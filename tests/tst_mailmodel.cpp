@@ -1254,6 +1254,24 @@ private slots:
         QCOMPARE(result.plainText, QStringLiteral("Café plain"));
     }
 
+    void htmlSanitizerKeepsOnlySafeInlineStyle()
+    {
+        const auto r = HtmlSanitizer::sanitize(QStringLiteral(
+            "<td style=\"background:#ff0000;color:RED;position:fixed;background-image:url(http://x/y)\" bgcolor=\"#00ff00\">a</td>"
+            "<span style=\"color:expression(alert(1));font-weight:bold;font-size:14px\">b</span>"
+            "<font color=\"#123456\" onclick=\"x()\">c</font><p align=\"center\">d</p>"));
+        QVERIFY(r.html.contains("color:red;"));
+        QVERIFY(r.html.contains("background-color:#ff0000;"));
+        QVERIFY(r.html.contains("font-weight:bold;"));
+        QVERIFY(r.html.contains("font-size:14px;"));
+        QVERIFY(r.html.contains("color:#123456;"));
+        QVERIFY(r.html.contains("text-align:center;"));
+        QVERIFY(!r.html.contains("position"));
+        QVERIFY(!r.html.contains("url("));
+        QVERIFY(!r.html.contains("expression"));
+        QVERIFY(!r.html.contains("onclick"));
+    }
+
     void htmlSanitizerStripsActiveContentAndKeepsStructure()
     {
         const auto r = HtmlSanitizer::sanitize(QStringLiteral(
