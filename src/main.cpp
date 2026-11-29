@@ -1,6 +1,7 @@
 #include "accountmanager.h"
 #include "mailmodel.h"
 #include "trustedsenders.h"
+#include "rulebook.h"
 #include "app_paths.h"
 #include "credentialvault.h"
 #include "mailstore.h"
@@ -75,6 +76,8 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("syncManager"), &syncManager);
     TrustedSenders trustedSenders;
     engine.rootContext()->setContextProperty(QStringLiteral("trustedSenders"), &trustedSenders);
+    RuleBook ruleBook;
+    engine.rootContext()->setContextProperty(QStringLiteral("ruleBook"), &ruleBook);
     QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine,
                      [](const QList<QQmlError> &warnings) {
         for (const QQmlError &warning : warnings) {

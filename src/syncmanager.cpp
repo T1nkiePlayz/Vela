@@ -7,6 +7,7 @@
 
 #include "credentialvault.h"
 #include "mailstore.h"
+#include "rulebook.h"
 #include "mimebuilder.h"
 
 #include <QMetaObject>
@@ -827,7 +828,7 @@ void SyncManager::syncNow()
     }
 }
 
-void SyncManager::completeAccountSync(const MailAccount &account, const MailSyncBatch &batch)
+void SyncManager::completeAccountSync(const MailAccount &account, const MailSyncBatch &syncResult)
 {
     if (!m_activeAccounts.remove(account.id)) {
         return;
@@ -846,13 +847,42 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
         }
         return;
     }
+    MailSyncBatch batch = syncResult;
     QString error;
     // Never notify on an account's first sync: that is history, not new mail.
     QStringList fresh;
+    // Rules run once, on messages this device has never seen, before they are saved.
+    struct RuleAction { QString remoteId; QString kind; bool value; };
+    QList<RuleAction> ruleActions;
+    if (batch.succeeded && m_store) {
+        const QVariantList rules = RuleBook::load();
+        if (!rules.isEmpty()) {
+            for (QVariantMap &m : batch.messages) {
+                if (m_store->hasMessage(m.value(QStringLiteral("messageId")).toString())) {
+                    continue;
+                }
+                const RuleBook::Outcome o = RuleBook::evaluate(rules, m);
+                const QString remoteId = m.value(QStringLiteral("remoteId")).toString();
+                if (o.markRead) {
+                    m.insert(QStringLiteral("unread"), false);
+                    ruleActions.append({remoteId, QStringLiteral("read"), true});
+                }
+                if (o.star) {
+                    m.insert(QStringLiteral("starred"), true);
+                    ruleActions.append({remoteId, QStringLiteral("star"), true});
+                }
+                if (o.archive || o.trash) {
+                    m.insert(QStringLiteral("folder"), o.trash ? QStringLiteral("trash") : QStringLiteral("archive"));
+                    m.insert(QStringLiteral("unread"), false);
+                    ruleActions.append({remoteId, o.trash ? QStringLiteral("trash") : QStringLiteral("archive"), true});
+                }
+            }
+        }
+    }
     if (batch.succeeded && m_store && m_store->messageCountForAccount(account.id) > 0) {
         for (const QVariantMap &m : batch.messages) {
             if (m.value(QStringLiteral("unread")).toBool()
-                && !m_store->hasMessage(m.value(QStringLiteral("id")).toString())) {
+                && !m_store->hasMessage(m.value(QStringLiteral("messageId")).toString())) {
                 fresh << m.value(QStringLiteral("sender")).toString() + QStringLiteral(": ")
                              + m.value(QStringLiteral("subject")).toString();
             }
@@ -869,6 +899,12 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
                                       : error));
     } else {
         m_syncedMessages += batch.messages.size();
+        for (const RuleAction &a : ruleActions) {
+            m_store->enqueueAction(account.id, a.remoteId, a.kind, a.value);
+        }
+        if (!ruleActions.isEmpty()) {
+            flushActions();
+        }
         if (!fresh.isEmpty()) {
             emit newMailArrived(fresh.size() == 1 ? fresh.first()
                                                   : tr("%1 new messages").arg(fresh.size()),

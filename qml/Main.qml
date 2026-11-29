@@ -1249,6 +1249,64 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
             }
+            Text {
+                text: "Rules (applied to new mail as it arrives)"
+                color: ink
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                ComboBox {
+                    id: ruleField
+                    readonly property var keys: ["from", "subject", "any"]
+                    model: ["From contains", "Subject contains", "Anything contains"]
+                }
+                TextField {
+                    id: ruleText
+                    Layout.fillWidth: true
+                    placeholderText: "text"
+                    onAccepted: addRule.clicked()
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                ComboBox {
+                    id: ruleAction
+                    Layout.fillWidth: true
+                    readonly property var keys: ["read", "star", "archive", "trash"]
+                    model: ["Mark as read", "Star", "Archive", "Move to Trash"]
+                }
+                Button {
+                    id: addRule
+                    text: "Add rule"
+                    onClicked: {
+                        if (ruleBook.add("", ruleField.keys[ruleField.currentIndex], ruleText.text,
+                                         ruleAction.keys[ruleAction.currentIndex])) {
+                            ruleText.clear()
+                        }
+                    }
+                }
+            }
+            ListView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 120)
+                clip: true
+                model: ruleBook.rules
+                delegate: RowLayout {
+                    width: ListView.view.width
+                    Switch { checked: modelData.enabled; onToggled: ruleBook.setEnabled(index, checked) }
+                    Text {
+                        text: (modelData.field === "from" ? "From " : modelData.field === "subject" ? "Subject " : "Any ")
+                              + "\u201c" + modelData.text + "\u201d \u2192 " + modelData.action
+                        color: secondaryText
+                        font.pixelSize: 12
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                    ToolButton { text: "\u2715"; onClicked: ruleBook.remove(index) }
+                }
+            }
         }
     }
 

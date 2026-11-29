@@ -5,6 +5,7 @@
 #include "gmailoauthsession.h"
 #include "htmlsanitizer.h"
 #include "trustedsenders.h"
+#include "rulebook.h"
 #include "imapidlewatcher.h"
 #include "mailmodel.h"
 #include "mailstore.h"
@@ -615,6 +616,25 @@ class MailModelTest final : public QObject
     Q_OBJECT
 
 private slots:
+    void rulesMatchCaseInsensitivelyAndTrashBeatsArchive()
+    {
+        const QVariantList rules = {
+            QVariantMap{{"field", "from"}, {"text", "NEWS@shop"}, {"action", "archive"}},
+            QVariantMap{{"field", "subject"}, {"text", "invoice"}, {"action", "star"}},
+            QVariantMap{{"field", "any"}, {"text", "spam-word"}, {"action", "trash"}},
+            QVariantMap{{"field", "from"}, {"text", "shop"}, {"action", "read"}, {"enabled", false}}};
+        const QVariantMap news{{"sender", "Shop"}, {"address", "news@shop.example"},
+                               {"subject", "Weekly Invoice"}, {"preview", "hello spam-word"}};
+        const RuleBook::Outcome hit = RuleBook::evaluate(rules, news);
+        QVERIFY(hit.star);
+        QVERIFY(hit.trash);
+        QVERIFY(!hit.archive); // trash wins
+        QVERIFY(!hit.markRead); // disabled rule ignored
+        const RuleBook::Outcome miss = RuleBook::evaluate(
+            rules, {{"sender", "Ann"}, {"address", "ann@x.example"}, {"subject", "hi"}, {"preview", ""}});
+        QVERIFY(!miss.any());
+    }
+
     void applicationPathsUseXdgRoots()
     {
         QCOMPARE(AppPaths::configDirectory(),

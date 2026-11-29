@@ -43,6 +43,8 @@ qt_add_executable(vela
     src/daemonlink.h
     src/trustedsenders.cpp
     src/trustedsenders.h
+    src/rulebook.cpp
+    src/rulebook.h
     src/synccontroller.h
 )
 
@@ -75,6 +77,8 @@ qt_add_executable(veladaemon
     src/notifier.h
     src/syncclient.cpp
     src/syncclient.h
+    src/rulebook.cpp
+    src/rulebook.h
     src/syncmanager.cpp
     src/syncmanager.h
     src/synccontroller.h
@@ -132,6 +136,8 @@ if(BUILD_TESTING)
         tests/tst_mailmodel.cpp
         src/trustedsenders.cpp
         src/trustedsenders.h
+        src/rulebook.cpp
+        src/rulebook.h
         src/app_paths.cpp
         src/app_paths.h
         src/credentialvault.cpp
