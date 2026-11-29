@@ -2,6 +2,7 @@
 #include "mailmodel.h"
 #include "trustedsenders.h"
 #include "rulebook.h"
+#include "composeformatter.h"
 #include "app_paths.h"
 #include "credentialvault.h"
 #include "mailstore.h"
@@ -76,6 +77,8 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("syncManager"), &syncManager);
     TrustedSenders trustedSenders;
     engine.rootContext()->setContextProperty(QStringLiteral("trustedSenders"), &trustedSenders);
+    ComposeFormatter composeFormatter;
+    engine.rootContext()->setContextProperty(QStringLiteral("composeFormatter"), &composeFormatter);
     RuleBook ruleBook;
     engine.rootContext()->setContextProperty(QStringLiteral("ruleBook"), &ruleBook);
     QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine,

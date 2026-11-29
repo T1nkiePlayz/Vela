@@ -45,7 +45,8 @@ public:
     // validates, queues durably and sends; progress arrives via mailSendStateChanged.
     Q_INVOKABLE void sendMail(const QString &accountId, const QString &from, const QString &to,
                               const QString &cc, const QString &bcc, const QString &subject,
-                              const QString &body, const QStringList &attachments = {});
+                              const QString &body, const QStringList &attachments = {},
+                              const QString &html = {});
 
 signals:
     void attachmentSaved(const QString &messageId, const QString &attachmentId,

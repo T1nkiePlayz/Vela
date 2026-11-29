@@ -1041,9 +1041,9 @@ ApplicationWindow {
                                         composeTo.text = selected.address || ""
                                         composeSubject.text = selected.subject
                                             ? (/^re:/i.test(selected.subject) ? selected.subject : "Re: " + selected.subject) : ""
-                                        composeBody.text = "\n\nOn " + (selected.time || "") + ", "
+                                        composeFormatter.setPlain(composeBody.textDocument, "\n\nOn " + (selected.time || "") + ", "
                                             + (selected.sender || selected.address || "") + " wrote:\n"
-                                            + selectedBody.split("\n").map(l => "> " + l).join("\n")
+                                            + selectedBody.split("\n").map(l => "> " + l).join("\n"))
                                         composeBody.cursorPosition = 0
                                         composeDialog.open()
                                     }
@@ -1063,9 +1063,9 @@ ApplicationWindow {
                                     onClicked: {
                                         composeSubject.text = selected.subject
                                             ? (/^fwd?:/i.test(selected.subject) ? selected.subject : "Fwd: " + selected.subject) : ""
-                                        composeBody.text = "\n\n---------- Forwarded message ----------\nFrom: "
+                                        composeFormatter.setPlain(composeBody.textDocument, "\n\n---------- Forwarded message ----------\nFrom: "
                                             + (selected.sender || "") + " <" + (selected.address || "") + ">\nSubject: "
-                                            + (selected.subject || "") + "\n\n" + selectedBody
+                                            + (selected.subject || "") + "\n\n" + selectedBody)
                                         composeBody.cursorPosition = 0
                                         composeDialog.open()
                                     }
@@ -1110,7 +1110,7 @@ ApplicationWindow {
             if (!composeBusy)
                 return
             if (state === "sent") {
-                mailbox.sendMessage(composeTo.text, composeSubject.text, composeBody.text)
+                mailbox.sendMessage(composeTo.text, composeSubject.text, composeFormatter.plain(composeBody.textDocument))
                 composeBusy = false
                 composeDialog.close()
                 composeTo.clear()
@@ -1443,6 +1443,46 @@ ApplicationWindow {
             }
             Rectangle { Layout.fillWidth: true; height: 1; color: line }
 
+            Row {
+                Layout.leftMargin: 16
+                Layout.topMargin: 6
+                spacing: 2
+                ToolButton { text: "B"; font.bold: true; ToolTip.text: "Bold"; ToolTip.visible: hovered
+                    onClicked: composeFormatter.toggleBold(composeBody.textDocument, composeBody.selectionStart, composeBody.selectionEnd) }
+                ToolButton { text: "I"; font.italic: true; ToolTip.text: "Italic"; ToolTip.visible: hovered
+                    onClicked: composeFormatter.toggleItalic(composeBody.textDocument, composeBody.selectionStart, composeBody.selectionEnd) }
+                ToolButton { text: "U"; font.underline: true; ToolTip.text: "Underline"; ToolTip.visible: hovered
+                    onClicked: composeFormatter.toggleUnderline(composeBody.textDocument, composeBody.selectionStart, composeBody.selectionEnd) }
+                ToolButton { text: "\u2022"; ToolTip.text: "Bulleted list"; ToolTip.visible: hovered
+                    onClicked: composeFormatter.toggleList(composeBody.textDocument, composeBody.cursorPosition) }
+                ToolButton { text: "\ud83d\udd17"; ToolTip.text: "Link selected text"; ToolTip.visible: hovered
+                    enabled: composeBody.selectionStart !== composeBody.selectionEnd
+                    onClicked: linkRow.visible = !linkRow.visible }
+            }
+            RowLayout {
+                id: linkRow
+                visible: false
+                Layout.leftMargin: 20
+                Layout.rightMargin: 20
+                TextField {
+                    id: linkField
+                    Layout.fillWidth: true
+                    placeholderText: "https://example.com"
+                    onAccepted: applyLink.clicked()
+                }
+                Button {
+                    id: applyLink
+                    text: "Apply"
+                    onClicked: {
+                        if (composeFormatter.setLink(composeBody.textDocument, composeBody.selectionStart,
+                                                     composeBody.selectionEnd, linkField.text)) {
+                            linkField.clear()
+                            linkRow.visible = false
+                        }
+                    }
+                }
+            }
+
             TextArea {
                 id: composeBody
                 Layout.fillWidth: true
@@ -1452,6 +1492,7 @@ ApplicationWindow {
                 Layout.topMargin: 10
                 Layout.bottomMargin: 4
                 placeholderText: "Write something thoughtful…"
+                textFormat: TextEdit.RichText
                 background: null
                 color: ink
                 font.pixelSize: 12
@@ -1535,7 +1576,7 @@ ApplicationWindow {
                     text: composeBusy ? "Sending…" : "Send"
                     enabled: !composeBusy && composeFrom.count > 0 && composeTo.text.trim().length > 0
                              && composeSubject.text.trim().length > 0
-                             && composeBody.text.trim().length > 0
+                             && composeBody.length > 0 && composeBody.getText(0, composeBody.length).trim().length > 0
                     implicitHeight: 36
                     leftPadding: 17
                     rightPadding: 17
@@ -1549,8 +1590,10 @@ ApplicationWindow {
                         composeBusy = true
                         composeStatus.text = "Sending…"
                         syncManager.sendMail(choice.accountId, choice.address, composeTo.text, "", "",
-                                             composeSubject.text, composeBody.text,
-                                             composeDialog.attachments)
+                                             composeSubject.text,
+                                             composeFormatter.plain(composeBody.textDocument),
+                                             composeDialog.attachments,
+                                             composeFormatter.html(composeBody.textDocument))
                     }
                 }
 

@@ -6,6 +6,9 @@
 #include "htmlsanitizer.h"
 #include "trustedsenders.h"
 #include "rulebook.h"
+#include "composeformatter.h"
+#include <QTextCursor>
+#include <QTextDocument>
 #include "imapidlewatcher.h"
 #include "mailmodel.h"
 #include "mailstore.h"
@@ -616,6 +619,32 @@ class MailModelTest final : public QObject
     Q_OBJECT
 
 private slots:
+    void composeFormatterEmitsOnlySafeMinimalHtml()
+    {
+        QTextDocument doc;
+        QTextCursor c(&doc);
+        QTextCharFormat bold;
+        bold.setFontWeight(QFont::Bold);
+        c.insertText("a<b>&", bold);
+        c.insertText(" plain", QTextCharFormat());
+        QTextCharFormat link;
+        link.setAnchor(true);
+        link.setAnchorHref("javascript:alert(1)");
+        c.insertText(" bad", link);
+        link.setAnchorHref("https://example.com/?a=1&b=2");
+        c.insertText(" ok", link);
+        c.insertBlock();
+        c.createList(QTextListFormat::ListDisc);
+        c.insertText("item", QTextCharFormat());
+        const QString html = ComposeFormatter::toHtml(doc);
+        QVERIFY(html.contains("<b>a&lt;b&gt;&amp;</b> plain"));
+        QVERIFY(!html.contains("javascript"));
+        QVERIFY(html.contains("<a href=\"https://example.com/?a=1&amp;b=2\">"));
+        QVERIFY(html.contains("<ul><li>item</li></ul>"));
+        QVERIFY(!html.contains("style"));
+        QCOMPARE(ComposeFormatter::toPlain(doc), QString("a<b>& plain bad ok\nitem"));
+    }
+
     void rulesMatchCaseInsensitivelyAndTrashBeatsArchive()
     {
         const QVariantList rules = {

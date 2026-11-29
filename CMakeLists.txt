@@ -45,6 +45,8 @@ qt_add_executable(vela
     src/trustedsenders.h
     src/rulebook.cpp
     src/rulebook.h
+    src/composeformatter.cpp
+    src/composeformatter.h
     src/synccontroller.h
 )
 
@@ -138,6 +140,8 @@ if(BUILD_TESTING)
         src/trustedsenders.h
         src/rulebook.cpp
         src/rulebook.h
+        src/composeformatter.cpp
+        src/composeformatter.h
         src/app_paths.cpp
         src/app_paths.h
         src/credentialvault.cpp
@@ -172,6 +176,7 @@ if(BUILD_TESTING)
     target_include_directories(tst_mailmodel PRIVATE src)
     target_link_libraries(tst_mailmodel PRIVATE
         Qt6::Core
+        Qt6::Quick
         Qt6::Gui
         Qt6::Network
         Qt6::NetworkAuth
