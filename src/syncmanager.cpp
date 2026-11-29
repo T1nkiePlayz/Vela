@@ -565,6 +565,17 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
         return;
     }
     QString error;
+    // Never notify on an account's first sync: that is history, not new mail.
+    QStringList fresh;
+    if (batch.succeeded && m_store && m_store->messageCountForAccount(account.id) > 0) {
+        for (const QVariantMap &m : batch.messages) {
+            if (m.value(QStringLiteral("unread")).toBool()
+                && !m_store->hasMessage(m.value(QStringLiteral("id")).toString())) {
+                fresh << m.value(QStringLiteral("sender")).toString() + QStringLiteral(": ")
+                             + m.value(QStringLiteral("subject")).toString();
+            }
+        }
+    }
     if (!batch.succeeded) {
         m_errors.append(QStringLiteral("%1: %2").arg(account.email, batch.error));
     } else if (!m_store
@@ -576,6 +587,12 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
                                       : error));
     } else {
         m_syncedMessages += batch.messages.size();
+        if (!fresh.isEmpty()) {
+            emit newMailArrived(fresh.size() == 1 ? fresh.first()
+                                                  : tr("%1 new messages").arg(fresh.size()),
+                                fresh.size() == 1 ? account.email : fresh.mid(0, 3).join(u'\n'),
+                                int(fresh.size()));
+        }
         if (!batch.messages.isEmpty()) {
             emit messagesUpdated();
         }

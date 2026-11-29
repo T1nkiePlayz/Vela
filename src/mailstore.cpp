@@ -235,6 +235,22 @@ bool MailStore::saveMessage(const QVariantMap &message, int sortOrder, QString *
     return true;
 }
 
+int MailStore::messageCountForAccount(const QString &accountId) const
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("SELECT COUNT(*) FROM messages WHERE account_id = :a"));
+    query.bindValue(QStringLiteral(":a"), accountId);
+    return query.exec() && query.next() ? query.value(0).toInt() : 0;
+}
+
+bool MailStore::hasMessage(const QString &messageId) const
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("SELECT 1 FROM messages WHERE id = :id"));
+    query.bindValue(QStringLiteral(":id"), messageId);
+    return query.exec() && query.next();
+}
+
 bool MailStore::saveInsights(const QString &messageId, const QString &json)
 {
     if (!m_database.isOpen() || messageId.isEmpty() || json.size() > 64 * 1024) {

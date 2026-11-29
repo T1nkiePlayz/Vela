@@ -36,6 +36,8 @@ public:
     bool loadAccounts(QList<MailAccount> *accounts, QString *error = nullptr) const;
     bool saveAccount(const MailAccount &account, QString *error = nullptr);
     bool removeAccount(const QString &accountId, QString *error = nullptr);
+    int messageCountForAccount(const QString &accountId) const;
+    bool hasMessage(const QString &messageId) const;
     bool loadSyncState(const QString &accountId, MailSyncState *state, QString *error = nullptr) const;
     bool applySyncBatch(const QString &accountId,
                         const QList<QVariantMap> &messages,

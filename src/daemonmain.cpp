@@ -2,12 +2,51 @@
 #include "credentialvault.h"
 #include "daemonserver.h"
 #include "mailstore.h"
+#include "notifier.h"
 #include "syncmanager.h"
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QLocalSocket>
 #include <cstdio>
+
+namespace {
+
+// systemd user unit (reliable on Hyprland/Wayland sessions, unlike XDG autostart).
+int setAutostart(bool enable)
+{
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
+        + QStringLiteral("/systemd/user");
+    const QString unit = dir + QStringLiteral("/vela-daemon.service");
+    if (enable) {
+        QDir().mkpath(dir);
+        QFile file(unit);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            std::fprintf(stderr, "Cannot write %s\n", qPrintable(unit));
+            return 1;
+        }
+        file.write(QByteArrayLiteral("[Unit]\nDescription=Vela background mail sync\n"
+                                     "After=graphical-session.target\n\n[Service]\nExecStart=")
+                   + QCoreApplication::applicationFilePath().toUtf8()
+                   + QByteArrayLiteral("\nRestart=on-failure\nRestartSec=10\nMemoryHigh=150M\n"
+                                       "Nice=10\n\n[Install]\nWantedBy=default.target\n"));
+        file.close();
+    }
+    QProcess::execute(QStringLiteral("systemctl"), {QStringLiteral("--user"), QStringLiteral("daemon-reload")});
+    const int rc = QProcess::execute(
+        QStringLiteral("systemctl"),
+        {QStringLiteral("--user"), enable ? QStringLiteral("enable") : QStringLiteral("disable"),
+         QStringLiteral("--now"), QStringLiteral("vela-daemon.service")});
+    if (!enable) {
+        QFile::remove(unit);
+    }
+    return rc == 0 ? 0 : 1;
+}
+
+} // namespace
 
 // Headless background process: owns sync. Links no Gui/Quick/QML.
 int main(int argc, char *argv[])
@@ -15,6 +54,13 @@ int main(int argc, char *argv[])
     QCoreApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("vela"));
     QCoreApplication::setOrganizationName(QStringLiteral("Vela"));
+
+    if (app.arguments().contains(QStringLiteral("--install-autostart"))) {
+        return setAutostart(true);
+    }
+    if (app.arguments().contains(QStringLiteral("--remove-autostart"))) {
+        return setAutostart(false);
+    }
 
     QString error;
     if (!AppPaths::ensure(&error)) {
@@ -35,6 +81,11 @@ int main(int argc, char *argv[])
     }
     SecretServiceCredentialVault vault;
     SyncManager sync(&store, &vault);
+    Notifier notifier;
+    QObject::connect(&sync, &SyncManager::newMailArrived, &notifier,
+                     [&notifier](const QString &title, const QString &body, int) {
+                         notifier.notifyNewMail(title, body);
+                     });
     DaemonServer server(&sync);
     if (!server.listen(&error)) {
         std::fprintf(stderr, "%s\n", qPrintable(error));

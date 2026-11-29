@@ -10,7 +10,7 @@ set(CMAKE_AUTOUIC ON)
 
 include(CTest)
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Network NetworkAuth Quick QuickControls2 Sql)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core DBus Gui Network NetworkAuth Quick QuickControls2 Sql)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SECRET REQUIRED IMPORTED_TARGET libsecret-1)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.85)
@@ -63,6 +63,8 @@ qt_add_executable(veladaemon
     src/mimebuilder.h
     src/smtpclient.cpp
     src/smtpclient.h
+    src/notifier.cpp
+    src/notifier.h
     src/syncclient.cpp
     src/syncclient.h
     src/syncmanager.cpp
@@ -71,6 +73,7 @@ qt_add_executable(veladaemon
 )
 target_link_libraries(veladaemon PRIVATE
     Qt6::Core
+    Qt6::DBus
     Qt6::Network
     Qt6::Sql
     PkgConfig::SECRET

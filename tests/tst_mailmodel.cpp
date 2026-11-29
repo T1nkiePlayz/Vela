@@ -1379,9 +1379,11 @@ private slots:
         connect(&manager, &SyncManager::fullBodyFetched,
                 &model, &MailModel::completeFullBodyFetch);
 
+        QSignalSpy newMail(&manager, &SyncManager::newMailArrived);
         manager.syncNow();
         QTRY_VERIFY_WITH_TIMEOUT(!manager.busy(), 10'000);
         QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(newMail.count(), 0); // first sync of an account is history, never a notification
         QCOMPARE(model.data(model.index(0), MailModel::SubjectRole).toString(),
                  QStringLiteral("Fixture subject m1"));
 
@@ -1393,6 +1395,9 @@ private slots:
         manager.syncNow();
         QTRY_VERIFY_WITH_TIMEOUT(!manager.busy(), 10'000);
         QCOMPARE(model.rowCount(), 2);
+        QCOMPARE(newMail.count(), 1); // exactly one notification for the one unseen unread message
+        QCOMPARE(newMail.at(0).at(2).toInt(), 1);
+        QVERIFY(newMail.at(0).at(0).toString().contains(QStringLiteral("Fixture subject m2")));
         QCOMPARE(model.selectedMessage().value(QStringLiteral("fullBody")).toString(), cachedBody);
         QVERIFY(model.selectedMessage().value(QStringLiteral("fullBodyLoaded")).toBool());
         QList<QVariantMap> storedMessages;
