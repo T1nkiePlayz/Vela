@@ -803,6 +803,7 @@ ApplicationWindow {
                                 try { return selected.insights ? JSON.parse(selected.insights) : null }
                                 catch (e) { return null }
                             }
+                            readonly property int blockedCount: richInfo && richInfo.blockedImages ? richInfo.blockedImages : 0
                             readonly property bool hasHtml: richInfo !== null && Boolean(richInfo.html)
                             property bool htmlOn: true
                             property bool imagesOnce: false
@@ -821,15 +822,16 @@ ApplicationWindow {
                                 spacing: 10
                                 Text {
                                     text: parent.parent.htmlOn
-                                          ? "Formatted (sanitized" + (parent.parent.richInfo.blockedImages > 0
-                                              ? ", " + parent.parent.richInfo.blockedImages + " image(s) blocked)" : ")")
+                                          ? "Formatted (sanitized" + (parent.parent.blockedCount > 0
+                                              ? ", " + parent.parent.blockedCount + " image(s) "
+                                                + (parent.parent.imagesAllowed ? "shown)" : "blocked)") : ")")
                                           : "Plain text"
                                     color: muted
                                     font.pixelSize: 11
                                 }
                                 Button {
                                     flat: true
-                                    visible: parent.parent.htmlOn && parent.parent.richInfo.blockedImages > 0
+                                    visible: parent.parent.htmlOn && parent.parent.blockedCount > 0
                                              && !parent.parent.imagesAllowed
                                     text: "Load images"
                                     onClicked: parent.parent.imagesOnce = true
@@ -861,7 +863,7 @@ ApplicationWindow {
                             Text {
                                 visible: parent.hasHtml && parent.htmlOn
                                 text: !parent.hasHtml ? ""
-                                      : (parent.imagesAllowed && parent.richInfo.htmlWithImages
+                                      : (parent.imagesAllowed && parent.richInfo && parent.richInfo.htmlWithImages
                                          ? parent.richInfo.htmlWithImages : parent.richInfo.html)
                                 color: secondaryText
                                 linkColor: accent
