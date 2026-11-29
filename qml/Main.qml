@@ -547,12 +547,14 @@ ApplicationWindow {
                                     required property string avatarColor
                                     required property bool unread
                                     required property bool starred
+                                    required property int threadCount
+                                    required property string threadKey
 
                                     width: messageList.width
                                     height: 103
                                     leftPadding: 22
                                     rightPadding: 18
-                                    highlighted: selected.messageId === messageId
+                                    highlighted: selected.threadKey === threadKey
 
                                     background: Rectangle {
                                         anchors.fill: parent
@@ -599,6 +601,21 @@ ApplicationWindow {
                                                     font.weight: unread ? Font.DemiBold : Font.Medium
                                                     elide: Text.ElideRight
                                                     Layout.fillWidth: true
+                                                }
+                                                Rectangle {
+                                                    visible: threadCount > 1
+                                                    implicitWidth: countLabel.implicitWidth + 10
+                                                    implicitHeight: 15
+                                                    radius: 7
+                                                    color: accentSoft
+                                                    Text {
+                                                        id: countLabel
+                                                        anchors.centerIn: parent
+                                                        text: threadCount
+                                                        color: accent
+                                                        font.pixelSize: 9
+                                                        font.weight: Font.DemiBold
+                                                    }
                                                 }
                                                 Text {
                                                     text: time
@@ -838,7 +855,7 @@ ApplicationWindow {
                                     ToolTip.visible: hovered
                                     ToolTip.text: "Archive"
                                     palette.buttonText: muted
-                                    onClicked: mailbox.archive(selected.messageId)
+                                    onClicked: mailbox.archiveThread(selected.messageId)
                                 }
 
                                 ToolButton {
@@ -847,7 +864,7 @@ ApplicationWindow {
                                     ToolTip.visible: hovered
                                     ToolTip.text: "Move to trash"
                                     palette.buttonText: muted
-                                    onClicked: mailbox.moveToTrash(selected.messageId)
+                                    onClicked: mailbox.trashThread(selected.messageId)
                                 }
 
                                 ToolButton {
@@ -875,7 +892,57 @@ ApplicationWindow {
                             }
                             readonly property bool imagesAllowed: imagesOnce || senderTrusted
                             readonly property string currentId: selected.messageId || ""
-                            onCurrentIdChanged: imagesOnce = false
+                            onCurrentIdChanged: { imagesOnce = false; threadOpen = false; showQuoted = false }
+
+                            property var thread: {
+                                mailbox.visibleCount // refresh when the mailbox changes
+                                return selected.messageId ? mailbox.threadMessages(selected.messageId) : []
+                            }
+                            property bool threadOpen: false
+
+                            Rectangle {
+                                visible: parent.thread.length > 1
+                                Layout.fillWidth: true
+                                implicitHeight: threadCol.implicitHeight + 16
+                                radius: 10
+                                color: accentSoft
+                                ColumnLayout {
+                                    id: threadCol
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    spacing: 4
+                                    Text {
+                                        text: (parent.parent.parent.threadOpen ? "\u25BE " : "\u25B8 ")
+                                              + "Conversation \u00B7 " + parent.parent.parent.thread.length + " messages"
+                                        color: accent
+                                        font.pixelSize: 11
+                                        font.weight: Font.DemiBold
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: parent.parent.parent.parent.threadOpen = !parent.parent.parent.parent.threadOpen
+                                        }
+                                    }
+                                    Repeater {
+                                        model: parent.parent.parent.threadOpen ? parent.parent.parent.thread : []
+                                        delegate: Text {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            text: (modelData.current ? "\u25CF " : "   ") + modelData.sender + "  \u00B7  "
+                                                  + modelData.time + "  \u00B7  " + modelData.preview
+                                            color: modelData.unread ? ink : secondaryText
+                                            font.pixelSize: 11
+                                            font.weight: modelData.unread || modelData.current ? Font.DemiBold : Font.Normal
+                                            elide: Text.ElideRight
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: mailbox.openMessage(parent.modelData.messageId)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
 
                             RowLayout {
                                 visible: parent.hasHtml
@@ -910,15 +977,26 @@ ApplicationWindow {
                                 }
                             }
 
+                            property bool showQuoted: false
+                            readonly property var quoteSplit: splitQuoted(selectedBody)
+
                             Text {
                                 visible: !parent.hasHtml || !parent.htmlOn
-                                text: selectedBody
+                                text: parent.showQuoted ? selectedBody : parent.quoteSplit.main
                                 color: secondaryText
                                 font.pixelSize: 13
                                 lineHeight: 1.55
                                 wrapMode: Text.Wrap
                                 textFormat: Text.PlainText
                                 Layout.fillWidth: true
+                            }
+
+                            Button {
+                                visible: (!parent.hasHtml || !parent.htmlOn) && parent.quoteSplit.quotedLines > 0
+                                flat: true
+                                text: parent.showQuoted ? "Hide quoted text"
+                                      : "\u22EF Show " + parent.quoteSplit.quotedLines + " quoted lines"
+                                onClicked: parent.showQuoted = !parent.showQuoted
                             }
 
                             Text {
@@ -1159,6 +1237,23 @@ ApplicationWindow {
                 }
             }
         }
+    }
+
+    // Splits a plain-text body into the new text and the quoted history that follows it.
+    function splitQuoted(body) {
+        var lines = (body || "").split("\n")
+        for (var i = 1; i < lines.length; ++i) {
+            var l = lines[i]
+            var isQuote = /^\s*>/.test(l)
+                || /^On .+wrote:\s*$/.test(l)
+                || /^-{2,}\s*(Original Message|Forwarded message)/i.test(l)
+            if (isQuote) {
+                var main = lines.slice(0, i).join("\n").replace(/\s+$/, "")
+                if (main.length === 0) break
+                return { main: main, quotedLines: lines.length - i }
+            }
+        }
+        return { main: body || "", quotedLines: 0 }
     }
 
     function muteSender() {

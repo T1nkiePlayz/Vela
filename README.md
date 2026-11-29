@@ -39,6 +39,10 @@ against live accounts at scale.
 - **Writing:** HTML compose editor, Cc/Bcc, reply and forward with quoting,
   contact autocomplete (Google Contacts plus past correspondents), undo send,
   send later (durable scheduled outbox), and local drafts that autosave.
+- **Conversations:** messages with the same subject (ignoring Re:/Fwd:)
+  collapse into one list row with a count; the reading pane shows the whole
+  conversation, including your sent replies, and collapses quoted history.
+  Archive and trash act on the whole conversation.
 - **Triage:** snooze (hide until a time, local only), one-click or web
   unsubscribe, mute sender, and a rules engine (from, subject, etc. to
   archive, trash, mark read or star).
@@ -58,11 +62,12 @@ but keeps cached messages.
 - Rules match headers and preview only, are not retroactive, and have one
   condition and one action each.
 - Snooze and the scheduled-send list are not synced or shown across restarts
-  in the UI. Mute works per sender (no threads yet).
+  in the UI. Mute works per sender.
 - Google Contacts needs a Gmail account re-authorized for the contacts scope
   and the People API enabled in your own Cloud project. `contacts/google` in
   QSettings turns it off; there is no UI toggle.
-- No threads, tray icon, notification click-to-open, cache purge controls or
+- Conversations are grouped by subject, not by Message-ID/References headers.
+- No tray icon, notification click-to-open, cache purge controls or
   packaging. The local SQLite cache is not encrypted.
 
 ## Background sync process

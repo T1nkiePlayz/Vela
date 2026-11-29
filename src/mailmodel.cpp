@@ -7,6 +7,7 @@
 #include "mailstore.h"
 
 #include <QDateTime>
+#include <QRegularExpression>
 #include <QSet>
 #include <QTimeZone>
 
@@ -215,10 +216,12 @@ QVariant MailModel::data(const QModelIndex &index, int role) const
     case PreviewRole: return message.preview;
     case BodyRole: return message.body;
     case TimeRole: return message.time;
-    case UnreadRole: return message.unread;
+    case UnreadRole: return message.unread || m_threadUnread.value(index.row(), false);
     case StarredRole: return message.starred;
     case AvatarColorRole: return message.avatarColor;
     case FolderRole: return message.folder;
+    case ThreadCountRole: return m_threadCounts.value(index.row(), 1);
+    case ThreadKeyRole: return threadKey(message);
     default: return {};
     }
 }
@@ -237,7 +240,9 @@ QHash<int, QByteArray> MailModel::roleNames() const
         {UnreadRole, "unread"},
         {StarredRole, "starred"},
         {AvatarColorRole, "avatarColor"},
-        {FolderRole, "messageFolder"}
+        {FolderRole, "messageFolder"},
+        {ThreadCountRole, "threadCount"},
+        {ThreadKeyRole, "threadKey"}
     };
 }
 
@@ -763,17 +768,114 @@ bool MailModel::matches(const Message &message) const
     return haystack.contains(query, Qt::CaseInsensitive);
 }
 
+QString MailModel::threadKey(const Message &message)
+{
+    if (message.folder == QLatin1String("drafts")) {
+        return message.id;
+    }
+    static const QRegularExpression prefix(
+        QStringLiteral("^\\s*(?:re|fwd?|aw|wg|sv|vs)\\s*(?:\\[\\d+\\])?\\s*:\\s*"),
+        QRegularExpression::CaseInsensitiveOption);
+    QString subject = message.subject;
+    for (int i = 0; i < 8; ++i) {
+        const QString next = QString(subject).remove(prefix);
+        if (next == subject) {
+            break;
+        }
+        subject = next;
+    }
+    subject = subject.simplified().toLower();
+    if (subject.isEmpty()) {
+        return message.id;
+    }
+    return message.accountId + QLatin1Char('|') + subject;
+}
+
 void MailModel::rebuildVisibleRows()
 {
     beginResetModel();
     m_visibleRows.clear();
+    m_threadCounts.clear();
+    m_threadUnread.clear();
+    QHash<QString, int> headRow; // thread key -> position in m_visibleRows
     for (int i = 0; i < m_messages.size(); ++i) {
-        if (matches(m_messages.at(i))) {
-            m_visibleRows.append(i);
+        const Message &message = m_messages.at(i);
+        if (!matches(message)) {
+            continue;
         }
+        if (message.folder != QLatin1String("drafts")) {
+            const QString key = threadKey(message);
+            const auto it = headRow.constFind(key);
+            if (it != headRow.constEnd()) {
+                ++m_threadCounts[*it];
+                if (message.unread) {
+                    m_threadUnread[*it] = true;
+                }
+                continue;
+            }
+            headRow.insert(key, m_visibleRows.size());
+        }
+        m_visibleRows.append(i);
+        m_threadCounts.append(1);
+        m_threadUnread.append(false);
     }
     endResetModel();
     emit visibleCountChanged();
+}
+
+QVariantList MailModel::threadMessages(const QString &id) const
+{
+    QVariantList out;
+    const int idx = indexForId(id);
+    if (idx < 0) {
+        return out;
+    }
+    const QString key = threadKey(m_messages.at(idx));
+    for (int i = m_messages.size() - 1; i >= 0; --i) { // oldest first
+        const Message &m = m_messages.at(i);
+        if (m.folder == QLatin1String("trash") || m.folder == QLatin1String("drafts")
+            || threadKey(m) != key) {
+            continue;
+        }
+        out.append(QVariantMap{
+            {QStringLiteral("messageId"), m.id}, {QStringLiteral("sender"), m.from},
+            {QStringLiteral("address"), m.address}, {QStringLiteral("initials"), m.initials},
+            {QStringLiteral("avatarColor"), m.avatarColor}, {QStringLiteral("time"), m.time},
+            {QStringLiteral("preview"), m.preview}, {QStringLiteral("unread"), m.unread},
+            {QStringLiteral("messageFolder"), m.folder},
+            {QStringLiteral("current"), m.id == id}});
+    }
+    return out;
+}
+
+QStringList MailModel::threadInboxIds(const QString &id) const
+{
+    QStringList ids;
+    const int idx = indexForId(id);
+    if (idx < 0) {
+        return ids;
+    }
+    const QString key = threadKey(m_messages.at(idx));
+    for (const Message &m : m_messages) {
+        if (m.folder == QLatin1String("inbox") && threadKey(m) == key) {
+            ids.append(m.id);
+        }
+    }
+    return ids;
+}
+
+void MailModel::archiveThread(const QString &id)
+{
+    for (const QString &mid : threadInboxIds(id)) {
+        archive(mid);
+    }
+}
+
+void MailModel::trashThread(const QString &id)
+{
+    for (const QString &mid : threadInboxIds(id)) {
+        moveToTrash(mid);
+    }
 }
 
 int MailModel::indexForId(const QString &id) const
@@ -801,6 +903,7 @@ QVariantMap MailModel::toVariantMap(const Message &message) const
         {QStringLiteral("starred"), message.starred},
         {QStringLiteral("avatarColor"), message.avatarColor},
         {QStringLiteral("messageFolder"), message.folder},
+        {QStringLiteral("threadKey"), threadKey(message)},
         {QStringLiteral("accountId"), message.accountId},
         {QStringLiteral("remoteId"), message.remoteId},
         {QStringLiteral("receivedAt"), message.receivedAt},

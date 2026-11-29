@@ -31,7 +31,9 @@ public:
         UnreadRole,
         StarredRole,
         AvatarColorRole,
-        FolderRole
+        FolderRole,
+        ThreadCountRole,
+        ThreadKeyRole
     };
     Q_ENUM(Role)
 
@@ -58,6 +60,12 @@ public:
                                const QString &plainText,
                                const QString &error,
                                const QString &insights = {});
+    // Conversation: every non-trash, non-draft message sharing the normalized subject
+    // (and account), oldest first. Each map has messageId, sender, address, initials,
+    // avatarColor, time, preview, unread, messageFolder, current.
+    Q_INVOKABLE QVariantList threadMessages(const QString &id) const;
+    Q_INVOKABLE void archiveThread(const QString &id);
+    Q_INVOKABLE void trashThread(const QString &id);
     Q_INVOKABLE void toggleStar(const QString &id);
     Q_INVOKABLE void toggleRead(const QString &id);
     Q_INVOKABLE void archive(const QString &id);
@@ -109,6 +117,8 @@ private:
         QString bodyError{};
     };
 
+    static QString threadKey(const Message &message);
+    QStringList threadInboxIds(const QString &id) const;
     bool matches(const Message &message) const;
     void rebuildVisibleRows();
     int indexForId(const QString &id) const;
@@ -128,6 +138,8 @@ private:
     MailStore *m_store = nullptr;
     QVector<Message> m_messages;
     QVector<int> m_visibleRows;
+    QVector<int> m_threadCounts;
+    QVector<bool> m_threadUnread;
     QString m_folder = QStringLiteral("inbox");
     QString m_searchText;
     QString m_selectedId;

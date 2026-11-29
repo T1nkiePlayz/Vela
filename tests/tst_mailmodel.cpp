@@ -780,6 +780,52 @@ private slots:
                  QStringLiteral("Zed Person"));
     }
 
+    void conversationsCollapseBySubject()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        MailAccount account;
+        account.id = QStringLiteral("acct");
+        account.email = QStringLiteral("me@example.test");
+        account.provider = MailProvider::PurelyMail;
+        account.enabled = true;
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        auto make = [](const QString &remote, const QString &subject, const QString &folder) {
+            return QVariantMap{{QStringLiteral("messageId"), QStringLiteral("t:") + remote},
+                               {QStringLiteral("accountId"), QStringLiteral("acct")},
+                               {QStringLiteral("remoteId"), remote},
+                               {QStringLiteral("sender"), QStringLiteral("S")},
+                               {QStringLiteral("address"), QStringLiteral("s@example.test")},
+                               {QStringLiteral("subject"), subject},
+                               {QStringLiteral("initials"), QStringLiteral("S")},
+                               {QStringLiteral("preview"), QStringLiteral("-")}, {QStringLiteral("body"), QStringLiteral("-")},
+                               {QStringLiteral("fullBody"), QStringLiteral("-")}, {QStringLiteral("time"), QStringLiteral("-")},
+                               {QStringLiteral("receivedAt"), QStringLiteral("-")}, {QStringLiteral("avatarColor"), QStringLiteral("#fff")},
+                               {QStringLiteral("messageFolder"), folder}};
+        };
+        QVERIFY2(store.applySyncBatch(QStringLiteral("acct"),
+                     {make(QStringLiteral("1"), QStringLiteral("Zebra plan"), QStringLiteral("inbox")),
+                      make(QStringLiteral("2"), QStringLiteral("Re: Zebra plan"), QStringLiteral("inbox")),
+                      make(QStringLiteral("3"), QStringLiteral("RE: re: zebra  plan"), QStringLiteral("sent"))}, {}, &error),
+                 qPrintable(error));
+        MailModel model(&store);
+        const int rows = model.rowCount();
+        int zebra = 0;
+        for (int i = 0; i < rows; ++i) {
+            if (model.data(model.index(i), MailModel::SubjectRole).toString().toLower().contains(QStringLiteral("zebra"))) {
+                ++zebra;
+                QCOMPARE(model.data(model.index(i), MailModel::ThreadCountRole).toInt(), 2);
+            }
+        }
+        QCOMPARE(zebra, 1);
+        QCOMPARE(model.threadMessages(QStringLiteral("t:1")).size(), 3);
+        model.archiveThread(QStringLiteral("t:1"));
+        QCOMPARE(model.rowCount(), rows - 1);
+    }
+
     void startsWithInboxMessages()
     {
         MailModel model;
