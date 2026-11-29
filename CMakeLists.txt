@@ -192,7 +192,7 @@ endif()
 
 configure_file(assets/vela.desktop.in "${CMAKE_CURRENT_BINARY_DIR}/vela.desktop" @ONLY)
 
-install(TARGETS vela veladaemon RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(TARGETS vela veladaemon velarender RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/vela.desktop"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
 install(FILES assets/vela.svg
