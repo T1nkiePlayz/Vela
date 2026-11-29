@@ -57,8 +57,9 @@ but keeps cached messages.
 ## Known limitations
 
 - Nothing has been verified against live providers beyond mock-server tests.
-- PurelyMail syncs only the Inbox. Sent copies and drafts are local only (no
-  IMAP APPEND), and reopened drafts restore plain text.
+- PurelyMail syncs the Inbox and a folder named `Sent` (sent mail is also
+  appended there over IMAP; a mailbox with a different name is skipped).
+  Drafts are local only and reopened drafts restore plain text.
 - Rules match headers and preview only, are not retroactive, and have one
   condition and one action each.
 - Snooze and the scheduled-send list are not synced or shown across restarts

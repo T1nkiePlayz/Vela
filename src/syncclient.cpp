@@ -485,7 +485,8 @@ QVariantMap imapMessage(const MailAccount &account, const QByteArray &response,
         {QStringLiteral("unread"), !flags.contains(QStringLiteral("\\SEEN"))},
         {QStringLiteral("starred"), flags.contains(QStringLiteral("\\FLAGGED"))},
         {QStringLiteral("listUnsubscribe"), headers.value(QStringLiteral("list-unsubscribe"))},
-        {QStringLiteral("listUnsubscribePost"), headers.value(QStringLiteral("list-unsubscribe-post"))}
+        {QStringLiteral("listUnsubscribePost"), headers.value(QStringLiteral("list-unsubscribe-post"))},
+        {QStringLiteral("toHeader"), headers.value(QStringLiteral("to"))}
     };
 }
 
@@ -1245,8 +1246,94 @@ QByteArray fetchCommand(quint64 startUid, quint64 endUid)
 {
     return QByteArrayLiteral("UID FETCH ") + QByteArray::number(startUid) + ':'
         + QByteArray::number(endUid)
-        + QByteArrayLiteral(" (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]"
+        + QByteArrayLiteral(" (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]"
                             " BODY.PEEK[TEXT]<0.512>)");
+}
+
+
+// Remote ids: plain digits are INBOX UIDs; "S<uid>" are UIDs in the Sent folder.
+struct ImapRef {
+    QByteArray mailbox = QByteArrayLiteral("INBOX");
+    quint64 uid = 0;
+    bool valid = false;
+};
+
+ImapRef parseImapRef(const QString &remoteId)
+{
+    ImapRef ref;
+    QString digits = remoteId;
+    if (remoteId.startsWith(QLatin1Char('S'))) {
+        ref.mailbox = QByteArrayLiteral("Sent");
+        digits = remoteId.mid(1);
+    }
+    ref.uid = digits.toULongLong(&ref.valid);
+    ref.valid = ref.valid && ref.uid > 0;
+    return ref;
+}
+
+// Best-effort pull of the Sent folder on an already-open, authenticated connection.
+// Never fails the batch; a missing Sent folder is simply skipped.
+void pullSent(ImapConnection &imap, const MailAccount &account, const MailSyncState &state,
+              MailSyncBatch *batch)
+{
+    batch->state.sentCursor = state.sentCursor;
+    batch->state.sentValidity = state.sentValidity;
+    const ImapConnection::Reply selected = imap.command(QByteArrayLiteral("EXAMINE Sent"));
+    if (!selected.error.isEmpty() || !selected.ok) {
+        return;
+    }
+    QString text;
+    for (const QByteArray &line : selected.untagged) {
+        text += QString::fromUtf8(line);
+    }
+    static const QRegularExpression validityExpression(
+        QStringLiteral("\\bUIDVALIDITY\\s+(\\d+)"), QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression nextExpression(
+        QStringLiteral("\\bUIDNEXT\\s+(\\d+)"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch validityMatch = validityExpression.match(text);
+    const QRegularExpressionMatch nextMatch = nextExpression.match(text);
+    if (!validityMatch.hasMatch() || !nextMatch.hasMatch()) {
+        return;
+    }
+    const QString validity = validityMatch.captured(1);
+    const quint64 uidNext = nextMatch.captured(1).toULongLong();
+    bool cursorValid = false;
+    const quint64 saved = state.sentCursor.toULongLong(&cursorValid);
+    const bool trusted = cursorValid && !state.sentCursor.isEmpty() && state.sentValidity == validity;
+    const quint64 last = trusted ? saved
+        : (uidNext > quint64(kMaximumMessagesPerSync + 1) ? uidNext - quint64(kMaximumMessagesPerSync + 1) : 0);
+    const quint64 start = last + 1;
+    const quint64 end = std::min(uidNext > 0 ? uidNext - 1 : 0, start + quint64(kMaximumMessagesPerSync - 1));
+    if (start > end) {
+        batch->state.sentCursor = QString::number(last);
+        batch->state.sentValidity = validity;
+        return;
+    }
+    const ImapConnection::Reply fetch = imap.command(fetchCommand(start, end));
+    if (!fetch.error.isEmpty() || !fetch.ok) {
+        return;
+    }
+    QList<QVariantMap> messages;
+    QString parseError;
+    if (!collectFetched(account, fetch, start, end, &messages, &parseError)) {
+        return;
+    }
+    for (QVariantMap message : messages) {
+        const QString uid = message.value(QStringLiteral("remoteId")).toString();
+        const QString to = message.value(QStringLiteral("toHeader")).toString();
+        QString address;
+        const QString name = senderName(to, &address);
+        message.insert(QStringLiteral("messageId"), QStringLiteral("purelymail:%1:S%2").arg(account.id, uid));
+        message.insert(QStringLiteral("remoteId"), QStringLiteral("S") + uid);
+        message.insert(QStringLiteral("messageFolder"), QStringLiteral("sent"));
+        message.insert(QStringLiteral("unread"), false);
+        message.insert(QStringLiteral("sender"), name.isEmpty() ? to : name);
+        message.insert(QStringLiteral("address"), address.isEmpty() ? to : address);
+        message.insert(QStringLiteral("initials"), QStringLiteral("\u2197"));
+        batch->messages.append(message);
+    }
+    batch->state.sentCursor = QString::number(end);
+    batch->state.sentValidity = validity;
 }
 
 } // namespace
@@ -1349,8 +1436,10 @@ MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
     const quint64 endUid = std::min(uidNext - 1,
                                     startUid + static_cast<quint64>(kMaximumMessagesPerSync - 1));
     if (startUid > endUid) {
-        batch.state = {QString::number(lastUid), uidValidity};
+        batch.state.cursor = QString::number(lastUid);
+        batch.state.uidValidity = uidValidity;
         batch.succeeded = true;
+        pullSent(imap, account, state, &batch);
         imap.logout();
         return batch;
     }
@@ -1379,6 +1468,7 @@ MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
     batch.state.cursor = QString::number(endUid);
     batch.state.uidValidity = uidValidity;
     batch.succeeded = true;
+    pullSent(imap, account, state, &batch);
     imap.logout();
     return batch;
 }
@@ -1390,8 +1480,9 @@ MailAttachmentResult PurelyMailImapClient::fetchAttachment(const MailAccount &ac
                                                            SyncCancellationToken cancellation) const
 {
     MailAttachmentResult result;
-    bool uidValid = false;
-    const quint64 uid = remoteId.toULongLong(&uidValid);
+    const ImapRef ref = parseImapRef(remoteId);
+    const bool uidValid = ref.valid;
+    const quint64 uid = ref.uid;
     if (!validAccount(account, MailProvider::PurelyMail, password, &result.error)) {
         return result;
     }
@@ -1409,7 +1500,7 @@ MailAttachmentResult PurelyMailImapClient::fetchAttachment(const MailAccount &ac
     }
     const QList<ImapConnection::Reply> replies = imap.login(
         account.email, password,
-        {QByteArrayLiteral("EXAMINE INBOX"),
+        {QByteArrayLiteral("EXAMINE ") + ref.mailbox,
          QByteArrayLiteral("UID FETCH ") + QByteArray::number(uid) + QByteArrayLiteral(" (UID BODY.PEEK[])")});
     imap.logout();
     if (replies.size() < 3 || !replies.first().ok || !replies.at(2).ok) {
@@ -1441,8 +1532,9 @@ MailFullBodyResult PurelyMailImapClient::fetchPlainTextBody(const MailAccount &a
                                                             SyncCancellationToken cancellation) const
 {
     MailFullBodyResult result;
-    bool uidValid = false;
-    const quint64 uid = remoteId.toULongLong(&uidValid);
+    const ImapRef ref = parseImapRef(remoteId);
+    const bool uidValid = ref.valid;
+    const quint64 uid = ref.uid;
     if (!validAccount(account, MailProvider::PurelyMail, password, &result.error)) {
         return result;
     }
@@ -1460,7 +1552,7 @@ MailFullBodyResult PurelyMailImapClient::fetchPlainTextBody(const MailAccount &a
     }
     const QList<ImapConnection::Reply> replies = imap.login(
         account.email, password,
-        {QByteArrayLiteral("EXAMINE INBOX"),
+        {QByteArrayLiteral("EXAMINE ") + ref.mailbox,
          QByteArrayLiteral("UID FETCH ") + QByteArray::number(uid)
              + QByteArrayLiteral(" (UID BODY.PEEK[]<0.524288>)")});
     imap.logout();
@@ -1626,13 +1718,14 @@ MailActionResult PurelyMailImapClient::applyActions(const MailAccount &account,
     if (!isSafeImapEndpoint(m_endpoints.imapUrl)) {
         return failAll(QStringLiteral("PurelyMail IMAP must use TLS; plaintext IMAP is allowed only on loopback."));
     }
-    QList<QByteArray> commands{QByteArrayLiteral("SELECT INBOX")};
+    QList<QByteArray> commands;
+    QList<qsizetype> replyIndex; // reply position per item (login is reply 0)
+    QByteArray current;
     for (const MailActionItem &item : items) {
-        bool ok = false;
-        const quint64 uid = item.remoteId.toULongLong(&ok);
-        const QByteArray u = QByteArray::number(uid);
+        const ImapRef ref = parseImapRef(item.remoteId);
+        const QByteArray u = QByteArray::number(ref.uid);
         QByteArray command;
-        if (!ok || uid == 0) {
+        if (!ref.valid) {
             command = QByteArrayLiteral("NOOP");
         } else if (item.kind == QLatin1String("read")) {
             command = "UID STORE " + u + (item.value ? " +FLAGS.SILENT (\\Seen)" : " -FLAGS.SILENT (\\Seen)");
@@ -1645,7 +1738,15 @@ MailActionResult PurelyMailImapClient::applyActions(const MailAccount &account,
         } else {
             command = QByteArrayLiteral("NOOP");
         }
+        if (ref.valid && ref.mailbox != current) {
+            commands << (QByteArrayLiteral("SELECT ") + ref.mailbox);
+            current = ref.mailbox;
+        }
+        replyIndex << commands.size() + 1;
         commands << command;
+    }
+    if (commands.isEmpty()) {
+        return result;
     }
     ImapConnection imap(kMaximumJobDurationMs, cancellation);
     QString error;
@@ -1658,11 +1759,8 @@ MailActionResult PurelyMailImapClient::applyActions(const MailAccount &account,
         return failAll(replies.isEmpty() || replies.first().error.isEmpty()
                            ? QStringLiteral("PurelyMail rejected the IMAP login.") : replies.first().error);
     }
-    if (replies.size() < 2 || !replies.at(1).ok) {
-        return failAll(QStringLiteral("PurelyMail could not select the inbox."));
-    }
     for (qsizetype i = 0; i < items.size(); ++i) {
-        const qsizetype r = i + 2;
+        const qsizetype r = replyIndex.at(i);
         if (r < replies.size() && replies.at(r).ok) {
             result.done << items.at(i).seq;
         } else {
@@ -1673,4 +1771,32 @@ MailActionResult PurelyMailImapClient::applyActions(const MailAccount &account,
         }
     }
     return result;
+}
+
+QString PurelyMailImapClient::appendMessage(const MailAccount &account, const QString &password,
+                                            const QString &mailbox, const QByteArray &rfc822,
+                                            SyncCancellationToken cancellation) const
+{
+    QString error;
+    if (!validAccount(account, MailProvider::PurelyMail, password, &error)) {
+        return error;
+    }
+    if (!isSafeImapEndpoint(m_endpoints.imapUrl)) {
+        return QStringLiteral("PurelyMail IMAP must use TLS; plaintext IMAP is allowed only on loopback.");
+    }
+    ImapConnection imap(kMaximumJobDurationMs, cancellation);
+    if (!imap.open(m_endpoints.imapUrl, &error)) {
+        return error;
+    }
+    const QList<ImapConnection::Reply> login = imap.login(account.email, password);
+    if (login.isEmpty() || !login.first().error.isEmpty() || !login.first().ok) {
+        imap.logout();
+        return QStringLiteral("PurelyMail rejected the IMAP login.");
+    }
+    const ImapConnection::Reply reply = imap.append(mailbox.toLatin1(), QByteArrayLiteral("\\Seen"), rfc822);
+    imap.logout();
+    if (!reply.error.isEmpty()) {
+        return reply.error;
+    }
+    return reply.ok ? QString{} : QString::fromUtf8(reply.status);
 }

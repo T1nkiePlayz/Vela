@@ -647,6 +647,12 @@ void SyncManager::startSend(const QString &outboxId)
                     account.email, secret, envelopeFrom, recipients, rfc822, cancellation);
                 result.outcome = smtp.outcome;
                 result.error = smtp.error;
+                if (smtp.outcome == SmtpResult::Outcome::Sent) {
+                    // File a server-side Sent copy; failure only means the local copy stays local.
+                    PurelyMailSyncEndpoints imapOnly = purely;
+                    PurelyMailImapClient(imapOnly).appendMessage(
+                        account, secret, QStringLiteral("Sent"), rfc822, cancellation);
+                }
             }
             secret.clear();
             if (!self) {
@@ -920,7 +926,8 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
         const QVariantList rules = RuleBook::load();
         if (!rules.isEmpty()) {
             for (QVariantMap &m : batch.messages) {
-                if (m_store->hasMessage(m.value(QStringLiteral("messageId")).toString())) {
+                if (m.value(QStringLiteral("messageFolder")).toString() == QLatin1String("sent")
+                    || m_store->hasMessage(m.value(QStringLiteral("messageId")).toString())) {
                     continue;
                 }
                 const RuleBook::Outcome o = RuleBook::evaluate(rules, m);
@@ -967,6 +974,17 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
         }
         if (batch.hasServerUids) {
             removedCount += m_store->pruneInboxMissing(account.id, batch.serverUids);
+        }
+        if (account.provider == MailProvider::PurelyMail) {
+            QStringList sentSubjects;
+            for (const QVariantMap &m : batch.messages) {
+                if (m.value(QStringLiteral("messageFolder")).toString() == QLatin1String("sent")) {
+                    sentSubjects << m.value(QStringLiteral("subject")).toString();
+                }
+            }
+            if (!sentSubjects.isEmpty()) {
+                removedCount += m_store->dropLocalSentCopies(account.id, sentSubjects);
+            }
         }
         if (batch.contactsFetched && m_store->saveContacts(batch.contacts)) {
             QSettings().setValue(QStringLiteral("contacts/last/") + account.id,

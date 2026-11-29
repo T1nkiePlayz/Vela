@@ -858,6 +858,23 @@ bool MailStore::recoverInterruptedSends(QString *error)
     return true;
 }
 
+int MailStore::dropLocalSentCopies(const QString &accountId, const QStringList &subjects)
+{
+    int removed = 0;
+    for (const QString &subject : subjects) {
+        QSqlQuery query(m_database);
+        query.prepare(QStringLiteral(
+            "DELETE FROM messages WHERE id = (SELECT id FROM messages WHERE account_id = :a "
+            "AND folder = 'sent' AND remote_id = '' AND subject = :s LIMIT 1)"));
+        query.bindValue(QStringLiteral(":a"), accountId);
+        query.bindValue(QStringLiteral(":s"), subject);
+        if (query.exec()) {
+            removed += query.numRowsAffected() > 0 ? 1 : 0;
+        }
+    }
+    return removed;
+}
+
 bool MailStore::loadSyncState(const QString &accountId, MailSyncState *state, QString *error) const
 {
     if (!m_database.isOpen() || !state || accountId.trimmed().isEmpty()) {
@@ -866,7 +883,8 @@ bool MailStore::loadSyncState(const QString &accountId, MailSyncState *state, QS
 
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
-        "SELECT cursor, uid_validity FROM account_sync_state WHERE account_id = :account_id"));
+        "SELECT cursor, uid_validity, sent_cursor, sent_validity FROM account_sync_state "
+        "WHERE account_id = :account_id"));
     query.bindValue(QStringLiteral(":account_id"), accountId);
     if (!query.exec()) {
         assignError(error, QStringLiteral("Cannot read account sync state"), query.lastError());
@@ -875,6 +893,8 @@ bool MailStore::loadSyncState(const QString &accountId, MailSyncState *state, QS
     if (query.next()) {
         state->cursor = query.value(0).toString();
         state->uidValidity = query.value(1).toString();
+        state->sentCursor = query.value(2).toString();
+        state->sentValidity = query.value(3).toString();
     } else {
         *state = {};
     }
@@ -956,10 +976,14 @@ bool MailStore::applySyncBatch(const QString &accountId,
 
     QSqlQuery saveState(m_database);
     saveState.prepare(QStringLiteral(
-        "INSERT INTO account_sync_state (account_id, cursor, uid_validity, last_synced_at) "
-        "VALUES (:account_id, :cursor, :uid_validity, :last_synced_at) "
+        "INSERT INTO account_sync_state (account_id, cursor, uid_validity, sent_cursor, sent_validity, "
+        "last_synced_at) VALUES (:account_id, :cursor, :uid_validity, :sent_cursor, :sent_validity, "
+        ":last_synced_at) "
         "ON CONFLICT(account_id) DO UPDATE SET cursor=excluded.cursor, "
-        "uid_validity=excluded.uid_validity, last_synced_at=excluded.last_synced_at"));
+        "uid_validity=excluded.uid_validity, sent_cursor=excluded.sent_cursor, "
+        "sent_validity=excluded.sent_validity, last_synced_at=excluded.last_synced_at"));
+    saveState.bindValue(QStringLiteral(":sent_cursor"), state.sentCursor.isNull() ? QStringLiteral("") : state.sentCursor);
+    saveState.bindValue(QStringLiteral(":sent_validity"), state.sentValidity.isNull() ? QStringLiteral("") : state.sentValidity);
     saveState.bindValue(QStringLiteral(":account_id"), accountId);
     saveState.bindValue(QStringLiteral(":cursor"),
                         state.cursor.isNull() ? QStringLiteral("") : state.cursor);
@@ -1005,7 +1029,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 12) {
+    if (version > 13) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -1286,6 +1310,15 @@ bool MailStore::initializeSchema(QString *error)
                 "value TEXT NOT NULL, post TEXT NOT NULL DEFAULT '')"))
             || !schema.exec(QStringLiteral("PRAGMA user_version=12"))) {
             assignError(error, QStringLiteral("Cannot migrate contacts"), schema.lastError());
+            return false;
+        }
+    }
+    if (version < 13) {
+        QSqlQuery schema(m_database);
+        if (!schema.exec(QStringLiteral("ALTER TABLE account_sync_state ADD COLUMN sent_cursor TEXT NOT NULL DEFAULT ''"))
+            || !schema.exec(QStringLiteral("ALTER TABLE account_sync_state ADD COLUMN sent_validity TEXT NOT NULL DEFAULT ''"))
+            || !schema.exec(QStringLiteral("PRAGMA user_version=13"))) {
+            assignError(error, QStringLiteral("Cannot migrate sent-folder sync state"), schema.lastError());
             return false;
         }
     }

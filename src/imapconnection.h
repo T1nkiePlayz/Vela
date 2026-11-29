@@ -34,6 +34,8 @@ public:
                        const QList<QByteArray> &pipelined = {});
     QList<Reply> pipeline(const QList<QByteArray> &commands);
     Reply command(const QByteArray &command);
+    // APPEND with a synchronizing literal; mailbox must be a plain ASCII name.
+    Reply append(const QByteArray &mailbox, const QByteArray &flags, const QByteArray &message);
     void logout();
 
     // Exposed for tests: extract one tagged reply from a buffer.

@@ -13,6 +13,8 @@
 struct MailSyncState {
     QString cursor;
     QString uidValidity;
+    QString sentCursor;    // PurelyMail Sent folder cursor/validity
+    QString sentValidity;
 };
 
 class MailStore final
@@ -61,6 +63,8 @@ public:
     void failAction(qint64 seq); // counts an attempt; drops the action after the 5th
     int messageCountForAccount(const QString &accountId) const;
     bool hasMessage(const QString &messageId) const;
+    // Removes one local-only Sent copy per subject once the server copy was pulled. Returns rows removed.
+    int dropLocalSentCopies(const QString &accountId, const QStringList &subjects);
     bool loadSyncState(const QString &accountId, MailSyncState *state, QString *error = nullptr) const;
     bool applySyncBatch(const QString &accountId,
                         const QList<QVariantMap> &messages,

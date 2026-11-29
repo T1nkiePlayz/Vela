@@ -366,6 +366,17 @@ public:
                     QByteArray buffer = socket->property("imapBuffer").toByteArray();
                     buffer += socket->readAll();
                     while (true) {
+                        const int literal = socket->property("appendLen").toInt();
+                        if (literal > 0) {
+                            if (buffer.size() < literal + 2) {
+                                break;
+                            }
+                            m_appended = buffer.left(literal);
+                            buffer.remove(0, literal + 2);
+                            socket->setProperty("appendLen", 0);
+                            socket->write(socket->property("appendTag").toByteArray() + " OK appended\r\n");
+                            continue;
+                        }
                         const qsizetype lineEnd = buffer.indexOf("\r\n");
                         if (lineEnd < 0) {
                             break;
@@ -389,6 +400,9 @@ public:
         return QUrl(QStringLiteral("imap://127.0.0.1:%1/INBOX").arg(m_server.serverPort()));
     }
     QList<QByteArray> commands() const { return m_commands; }
+    void setHasSent(bool v) { m_hasSent = v; }
+    QByteArray appended() const { return m_appended; }
+    QByteArray appendMailbox() const { return m_appendMailbox; }
     void pushExists(int count)
     {
         if (m_idleSocket) {
@@ -411,7 +425,22 @@ private:
             socket->write("* CAPABILITY IMAP4rev1\r\n" + tag + " OK capability\r\n");
         } else if (command == "LOGIN") {
             socket->write(tag + " OK logged in\r\n");
+        } else if (command == "APPEND") {
+            const qsizetype open = arguments.lastIndexOf('{');
+            socket->setProperty("appendLen", arguments.mid(open + 1, arguments.size() - open - 2).toInt());
+            socket->setProperty("appendTag", tag);
+            m_appendMailbox = arguments.left(arguments.indexOf(' '));
+            socket->write("+ go ahead\r\n");
+        } else if ((command == "SELECT" || command == "EXAMINE") && arguments.contains("Sent")) {
+            socket->setProperty("mbox", QStringLiteral("Sent"));
+            if (!m_hasSent) {
+                socket->write(tag + " NO [NONEXISTENT] no such mailbox\r\n");
+            } else {
+                socket->write("* 1 EXISTS\r\n* OK [UIDVALIDITY 777] valid\r\n* OK [UIDNEXT 6] next\r\n"
+                              + tag + " OK selected\r\n");
+            }
         } else if (command == "SELECT" || command == "EXAMINE") {
+            socket->setProperty("mbox", QStringLiteral("INBOX"));
             const QByteArray uidNext = QByteArray::number(m_uidNext);
             socket->write("* 3 EXISTS\r\n* OK [UIDVALIDITY 321] valid\r\n* OK [UIDNEXT "
                           + uidNext + "] next\r\n" + tag + " OK selected\r\n");
@@ -425,6 +454,15 @@ private:
             socket->write("* 1 FETCH (UID " + arguments.split(' ').value(1) + " BODY[]<0> {"
                           + QByteArray::number(message.size()) + "}\r\n" + message + ")\r\n"
                           + tag + " OK fetch completed\r\n");
+        } else if (command == "UID" && arguments.toUpper().startsWith("FETCH")
+                   && socket->property("mbox").toString() == QLatin1String("Sent")) {
+            const QByteArray header = "From: Me <me@example.test>\r\nTo: Rita Recipient <rita@example.test>\r\n"
+                "Subject: Sent fixture\r\nDate: Thu, 09 Oct 2025 08:53:20 +0000\r\n\r\n";
+            const QByteArray body = "Sent body";
+            socket->write("* 1 FETCH (UID 5 FLAGS (\\Seen) BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)] {"
+                          + QByteArray::number(header.size()) + "}\r\n" + header
+                          + " BODY[TEXT]<0> {" + QByteArray::number(body.size()) + "}\r\n" + body
+                          + ")\r\n" + tag + " OK fetch completed\r\n");
         } else if (command == "UID" && arguments.toUpper().startsWith("FETCH")) {
             const QList<QByteArray> bounds = arguments.split(' ').value(1).split(':');
             const quint64 start = bounds.value(0).toULongLong();
@@ -469,6 +507,9 @@ private:
     QTcpServer m_server;
     QList<QByteArray> m_commands;
     quint64 m_uidNext = 106;
+    bool m_hasSent = false;
+    QByteArray m_appended;
+    QByteArray m_appendMailbox;
 };
 
 class MockSmtpServer final : public QObject
@@ -1371,6 +1412,65 @@ private slots:
         QCOMPARE(historyPaths.size(), 2);
         QVERIFY(historyPaths.at(0).contains(QStringLiteral("startHistoryId=100")));
         QVERIFY(historyPaths.at(1).contains(QStringLiteral("startHistoryId=200")));
+    }
+
+    void purelyMailPullsSentAndAppendsCopies()
+    {
+        MockImapServer server;
+        QVERIFY(server.isListening());
+        server.setHasSent(true);
+        PurelyMailSyncEndpoints endpoints;
+        endpoints.imapUrl = server.url();
+        PurelyMailImapClient client(endpoints);
+        MailAccount account;
+        account.id = QStringLiteral("sent-test");
+        account.provider = MailProvider::PurelyMail;
+        account.email = QStringLiteral("me@example.test");
+
+        MailSyncBatch batch;
+        std::atomic_bool finished = false;
+        std::thread worker([&]() {
+            batch = client.sync(account, QStringLiteral("pw"), {});
+            finished.store(true);
+        });
+        QVERIFY(waitForWorker(finished, worker));
+        QVERIFY2(batch.succeeded, qPrintable(batch.error));
+        QCOMPARE(batch.messages.size(), 4); // 3 inbox + 1 sent
+        const QVariantMap sent = batch.messages.last();
+        QCOMPARE(sent.value(QStringLiteral("remoteId")).toString(), QStringLiteral("S5"));
+        QCOMPARE(sent.value(QStringLiteral("messageFolder")).toString(), QStringLiteral("sent"));
+        QCOMPARE(sent.value(QStringLiteral("address")).toString(), QStringLiteral("rita@example.test"));
+        QVERIFY(!sent.value(QStringLiteral("unread")).toBool());
+        QCOMPARE(batch.state.sentCursor, QStringLiteral("5"));
+        QCOMPARE(batch.state.sentValidity, QStringLiteral("777"));
+
+        QString appendError = QStringLiteral("unset");
+        std::atomic_bool appended = false;
+        std::thread appender([&]() {
+            appendError = client.appendMessage(account, QStringLiteral("pw"), QStringLiteral("Sent"),
+                                               QByteArrayLiteral("Subject: hi\r\n\r\nbody"));
+            appended.store(true);
+        });
+        QVERIFY(waitForWorker(appended, appender));
+        QVERIFY2(appendError.isEmpty(), qPrintable(appendError));
+        QCOMPARE(server.appended(), QByteArrayLiteral("Subject: hi\r\n\r\nbody"));
+
+        // Local-only copy is dropped once the server copy is pulled.
+        QTemporaryDir directory;
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        QVERIFY(store.addLocalMessage(QVariantMap{
+            {QStringLiteral("messageId"), QStringLiteral("sent:x")}, {QStringLiteral("accountId"), account.id},
+            {QStringLiteral("remoteId"), QString{}}, {QStringLiteral("receivedAt"), QStringLiteral("-")},
+            {QStringLiteral("sender"), QStringLiteral("R")}, {QStringLiteral("address"), QStringLiteral("r@x.test")},
+            {QStringLiteral("initials"), QStringLiteral("R")}, {QStringLiteral("subject"), QStringLiteral("Sent fixture")},
+            {QStringLiteral("preview"), QStringLiteral("-")}, {QStringLiteral("body"), QStringLiteral("-")},
+            {QStringLiteral("fullBody"), QStringLiteral("-")}, {QStringLiteral("time"), QStringLiteral("-")},
+            {QStringLiteral("avatarColor"), QStringLiteral("#fff")}, {QStringLiteral("messageFolder"), QStringLiteral("sent")}}));
+        QCOMPARE(store.dropLocalSentCopies(account.id, {QStringLiteral("Sent fixture")}), 1);
+        QCOMPARE(store.dropLocalSentCopies(account.id, {QStringLiteral("Sent fixture")}), 0);
     }
 
     void purelyMailSyncUsesTlsEndpointAndIncrementalUids()

@@ -202,6 +202,46 @@ ImapConnection::Reply ImapConnection::command(const QByteArray &command)
     return pipeline({command}).value(0);
 }
 
+ImapConnection::Reply ImapConnection::append(const QByteArray &mailbox, const QByteArray &flags,
+                                             const QByteArray &message)
+{
+    Reply reply;
+    for (const char ch : mailbox) {
+        if (ch < 0x21 || ch > 0x7e || ch == '"' || ch == '\\') {
+            reply.error = QStringLiteral("Invalid mailbox name.");
+            return reply;
+        }
+    }
+    QList<QByteArray> tags;
+    const QByteArray cmd = "APPEND \"" + mailbox + "\" (" + flags + ") {" + QByteArray::number(message.size()) + "}";
+    if (!sendCommands({cmd}, &tags)) {
+        reply.error = QStringLiteral("Could not send IMAP commands.");
+        return reply;
+    }
+    QString error;
+    // Wait for the continuation request, or a tagged refusal.
+    while (!m_buffer.startsWith("+") && !m_buffer.contains(tags.first() + ' ')) {
+        if (!fill(&error)) {
+            reply.error = error;
+            return reply;
+        }
+    }
+    if (m_buffer.startsWith("+")) {
+        const qsizetype eol = m_buffer.indexOf("\r\n");
+        if (eol < 0) {
+            reply.error = QStringLiteral("Malformed IMAP continuation.");
+            return reply;
+        }
+        m_buffer.remove(0, eol + 2);
+        m_socket->write(message + "\r\n");
+        if (!m_socket->waitForBytesWritten(int(std::min<qint64>(remaining(), 10'000)))) {
+            reply.error = QStringLiteral("Could not send the message to the IMAP server.");
+            return reply;
+        }
+    }
+    return readReplies(tags).value(0);
+}
+
 QList<ImapConnection::Reply> ImapConnection::login(const QString &user, const QString &password,
                                                    const QList<QByteArray> &pipelined)
 {

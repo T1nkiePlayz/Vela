@@ -136,6 +136,10 @@ public:
     MailActionResult applyActions(const MailAccount &account, const QString &password,
                                   const QList<MailActionItem> &items,
                                   SyncCancellationToken cancellation = {}) const;
+    // Files a raw RFC 822 message in the named mailbox (e.g. "Sent") as seen. Empty error on success.
+    QString appendMessage(const MailAccount &account, const QString &password,
+                          const QString &mailbox, const QByteArray &rfc822,
+                          SyncCancellationToken cancellation = {}) const;
 
 private:
     PurelyMailSyncEndpoints m_endpoints;
