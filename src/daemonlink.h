@@ -13,6 +13,9 @@ class DaemonLink final : public QObject, public SyncController
     Q_OBJECT
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
+    Q_PROPERTY(int checkIntervalSeconds READ checkIntervalSeconds WRITE setCheckIntervalSeconds
+                   NOTIFY settingsChanged)
+    Q_PROPERTY(bool autostartEnabled READ autostartEnabled WRITE setAutostartEnabled NOTIFY settingsChanged)
 
 public:
     explicit DaemonLink(QObject *parent = nullptr);
@@ -20,6 +23,11 @@ public:
 
     QString status() const { return m_status; }
     bool busy() const { return m_busy; }
+
+    int checkIntervalSeconds() const;
+    void setCheckIntervalSeconds(int seconds);
+    bool autostartEnabled() const;
+    void setAutostartEnabled(bool enabled);
 
     Q_INVOKABLE void syncNow();
     void flushActions();
@@ -33,6 +41,7 @@ public:
                               const QString &body);
 
 signals:
+    void settingsChanged();
     void statusChanged();
     void messagesUpdated();
     void mailSendStateChanged(const QString &id, const QString &state, const QString &error);

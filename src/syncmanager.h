@@ -34,6 +34,8 @@ public:
     QString status() const;
     bool busy() const;
     int reconciliationIntervalMs() const;
+    // Clamped to 15 s .. 1 h.
+    void setReconciliationIntervalMs(int ms);
     Q_INVOKABLE void syncNow();
     void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
     void cancelAccountSync(const QString &accountId) override;

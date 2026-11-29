@@ -66,6 +66,11 @@ int SyncManager::reconciliationIntervalMs() const
     return m_timer.interval();
 }
 
+void SyncManager::setReconciliationIntervalMs(int ms)
+{
+    m_timer.setInterval(std::clamp(ms, 15'000, 3'600'000));
+}
+
 void SyncManager::cancelAccountSync(const QString &accountId)
 {
     const auto cancellation = m_cancellationTokens.constFind(accountId);

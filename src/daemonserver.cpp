@@ -1,3 +1,4 @@
+#include <QSettings>
 #include "daemonserver.h"
 
 #include "app_paths.h"
@@ -89,6 +90,10 @@ void DaemonServer::onReadyRead(QLocalSocket *socket)
         const QString op = msg.value(QStringLiteral("op")).toString();
         if (op == QLatin1String("syncNow")) {
             m_sync->syncNow();
+        } else if (op == QLatin1String("setInterval")) {
+            const int seconds = msg.value(QStringLiteral("seconds")).toInt(60);
+            m_sync->setReconciliationIntervalMs(seconds * 1000);
+            QSettings().setValue(QStringLiteral("sync/intervalSeconds"), seconds);
         } else if (op == QLatin1String("flushActions")) {
             m_sync->flushActions();
         } else if (op == QLatin1String("fetchBody")) {

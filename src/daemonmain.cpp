@@ -9,6 +9,7 @@
 #include <QDir>
 #include <QFile>
 #include <QProcess>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QLocalSocket>
 #include <cstdio>
@@ -81,6 +82,7 @@ int main(int argc, char *argv[])
     }
     SecretServiceCredentialVault vault;
     SyncManager sync(&store, &vault);
+    sync.setReconciliationIntervalMs(QSettings().value(QStringLiteral("sync/intervalSeconds"), 60).toInt() * 1000);
     Notifier notifier;
     QObject::connect(&sync, &SyncManager::newMailArrived, &notifier,
                      [&notifier](const QString &title, const QString &body, int) {

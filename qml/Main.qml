@@ -297,6 +297,14 @@ ApplicationWindow {
 
                 Item { Layout.fillHeight: true }
 
+                Button {
+                    Layout.fillWidth: true
+                    flat: true
+                    text: "⚙   Settings"
+                    palette.buttonText: muted
+                    onClicked: settingsDialog.open()
+                }
+
                 Rectangle {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 86
@@ -928,7 +936,12 @@ ApplicationWindow {
                                     }
                                     onClicked: {
                                         composeTo.text = selected.address || ""
-                                        composeSubject.text = selected.subject ? "Re: " + selected.subject : ""
+                                        composeSubject.text = selected.subject
+                                            ? (/^re:/i.test(selected.subject) ? selected.subject : "Re: " + selected.subject) : ""
+                                        composeBody.text = "\n\nOn " + (selected.time || "") + ", "
+                                            + (selected.sender || selected.address || "") + " wrote:\n"
+                                            + selectedBody.split("\n").map(l => "> " + l).join("\n")
+                                        composeBody.cursorPosition = 0
                                         composeDialog.open()
                                     }
                                 }
@@ -945,8 +958,12 @@ ApplicationWindow {
                                         border.color: line
                                     }
                                     onClicked: {
-                                        composeSubject.text = selected.subject ? "Fwd: " + selected.subject : ""
-                                        composeBody.text = "\n\n---------- Forwarded message ----------\n" + selectedBody
+                                        composeSubject.text = selected.subject
+                                            ? (/^fwd?:/i.test(selected.subject) ? selected.subject : "Fwd: " + selected.subject) : ""
+                                        composeBody.text = "\n\n---------- Forwarded message ----------\nFrom: "
+                                            + (selected.sender || "") + " <" + (selected.address || "") + ">\nSubject: "
+                                            + (selected.subject || "") + "\n\n" + selectedBody
+                                        composeBody.cursorPosition = 0
                                         composeDialog.open()
                                     }
                                 }
@@ -1004,6 +1021,46 @@ ApplicationWindow {
                 composeStatus.text = "Delivery unknown (" + error + ") — check your Sent folder before resending."
             } else if (state === "queued" && error.length > 0) {
                 composeStatus.text = "Temporary problem, retrying: " + error
+            }
+        }
+    }
+
+    Dialog {
+        id: settingsDialog
+        title: "Settings"
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(420, window.width - 40)
+        standardButtons: Dialog.Close
+        readonly property var intervals: [15, 30, 60, 120, 300, 900, 1800, 3600]
+        readonly property var labels: ["15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes",
+                                       "15 minutes", "30 minutes", "1 hour"]
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 14
+            Text {
+                text: "Check for new mail"
+                color: ink
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+            }
+            ComboBox {
+                Layout.fillWidth: true
+                model: settingsDialog.labels
+                currentIndex: Math.max(0, settingsDialog.intervals.indexOf(syncManager.checkIntervalSeconds))
+                onActivated: syncManager.checkIntervalSeconds = settingsDialog.intervals[currentIndex]
+            }
+            Text {
+                text: "How often the background process looks for new mail. Shorter is faster but uses more battery and network."
+                color: muted
+                font.pixelSize: 10
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            Switch {
+                text: "Run in the background at login"
+                checked: syncManager.autostartEnabled
+                onToggled: syncManager.autostartEnabled = checked
             }
         }
     }

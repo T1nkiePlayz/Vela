@@ -1,3 +1,7 @@
+#include <QFile>
+#include <QSettings>
+#include <QStandardPaths>
+#include <algorithm>
 #include "daemonlink.h"
 
 #include <QUuid>
@@ -147,4 +151,30 @@ void DaemonLink::onReadyRead()
                                  msg.value(QStringLiteral("insights")).toString());
         }
     }
+}
+
+int DaemonLink::checkIntervalSeconds() const
+{
+    return QSettings().value(QStringLiteral("sync/intervalSeconds"), 60).toInt();
+}
+
+void DaemonLink::setCheckIntervalSeconds(int seconds)
+{
+    seconds = std::clamp(seconds, 15, 3600);
+    QSettings().setValue(QStringLiteral("sync/intervalSeconds"), seconds);
+    send({{QStringLiteral("op"), QStringLiteral("setInterval")}, {QStringLiteral("seconds"), seconds}});
+    emit settingsChanged();
+}
+
+bool DaemonLink::autostartEnabled() const
+{
+    return QFile::exists(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
+                         + QStringLiteral("/systemd/user/vela-daemon.service"));
+}
+
+void DaemonLink::setAutostartEnabled(bool enabled)
+{
+    QProcess::execute(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("veladaemon")),
+                      {enabled ? QStringLiteral("--install-autostart") : QStringLiteral("--remove-autostart")});
+    emit settingsChanged();
 }
