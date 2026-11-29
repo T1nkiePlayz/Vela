@@ -220,6 +220,10 @@ struct Insights {
     QSet<QString> seenLinks;
     int trackers = 0;
     QStringList warnings;
+    int nextId = 0;
+    int wantId = -1;
+    QByteArray wanted;
+    bool found = false;
 };
 
 QString domainOf(const QString &address)
@@ -330,6 +334,11 @@ void collect(const QByteArray &raw, int depth, int *partsLeft, Insights &in)
         if (name.isEmpty()) {
             name = param(h.values.value(QStringLiteral("content-type")), QStringLiteral("name"));
         }
+        const int attachmentId = name.isEmpty() ? -1 : in.nextId++;
+        if (attachmentId >= 0 && attachmentId == in.wantId) {
+            in.wanted = decodeBody(body, h.values.value(QStringLiteral("content-transfer-encoding")));
+            in.found = true;
+        }
         if (!name.isEmpty() && in.attachments.size() < 50) {
             qint64 size = body.size();
             if (h.values.value(QStringLiteral("content-transfer-encoding")).trimmed().toLower()
@@ -338,7 +347,8 @@ void collect(const QByteArray &raw, int depth, int *partsLeft, Insights &in)
             }
             in.attachments.append(QJsonObject{{QStringLiteral("name"), name.left(200)},
                                               {QStringLiteral("type"), ct.type},
-                                              {QStringLiteral("size"), size}});
+                                              {QStringLiteral("size"), size},
+                                              {QStringLiteral("id"), QString::number(attachmentId)}});
             static const QRegularExpression risky(
                 QStringLiteral("\\.(exe|scr|bat|cmd|com|pif|js|jse|vbs|wsf|msi|jar|lnk|hta|iso|img)$"),
                 QRegularExpression::CaseInsensitiveOption);
@@ -491,6 +501,23 @@ QString htmlToText(const QString &htmlIn)
     static const QRegularExpression blankRuns(QStringLiteral("[ \\t]*\\n(?:[ \\t]*\\n){2,}"));
     out.replace(blankRuns, QStringLiteral("\n\n"));
     return out.trimmed();
+}
+
+bool attachmentData(const QByteArray &rawMessage, const QString &id, QByteArray *data)
+{
+    bool ok = false;
+    const int want = id.toInt(&ok);
+    if (!ok || want < 0) {
+        return false;
+    }
+    Insights in;
+    in.wantId = want;
+    int partsLeft = kMaxParts;
+    collect(rawMessage, 0, &partsLeft, in);
+    if (in.found) {
+        *data = in.wanted;
+    }
+    return in.found;
 }
 
 QString htmlPart(const QByteArray &rawMessage)

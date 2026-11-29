@@ -1,11 +1,18 @@
 #include "syncmanager.h"
 
+#include <QFile>
+#include <QFileInfo>
+#include <QMimeDatabase>
+#include <QUrl>
+
 #include "credentialvault.h"
 #include "mailstore.h"
 #include "mimebuilder.h"
 
 #include <QMetaObject>
 #include <QPointer>
+#include <QStandardPaths>
+#include <QDir>
 #include <QRunnable>
 #include <QUuid>
 #include <QDateTime>
@@ -174,6 +181,130 @@ void SyncManager::fetchFullBody(const QString &messageId,
         }));
 }
 
+namespace {
+QString safeAttachmentName(const QString &raw)
+{
+    QString name = QFileInfo(raw.trimmed()).fileName();
+    for (QChar &c : name) {
+        if (c.unicode() < 0x20 || c == QLatin1Char('/') || c == QLatin1Char('\\') || c == QLatin1Char(':')) {
+            c = QLatin1Char('_');
+        }
+    }
+    while (name.startsWith(QLatin1Char('.'))) {
+        name.remove(0, 1);
+    }
+    name = name.left(120);
+    return name.isEmpty() ? QStringLiteral("attachment") : name;
+}
+
+// Writes into Downloads without ever overwriting; returns the final path.
+QString saveAttachmentFile(const QByteArray &data, const QString &fileName, QString *error)
+{
+    QString dir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (dir.isEmpty()) {
+        dir = QDir::homePath();
+    }
+    QDir().mkpath(dir);
+    const QFileInfo info(safeAttachmentName(fileName));
+    for (int n = 0; n < 1000; ++n) {
+        const QString candidate = n == 0
+            ? info.fileName()
+            : QStringLiteral("%1 (%2)%3").arg(info.completeBaseName()).arg(n)
+                  .arg(info.suffix().isEmpty() ? QString{} : QLatin1Char('.') + info.suffix());
+        const QString path = QDir(dir).filePath(candidate);
+        QFile file(path);
+        // NewOnly fails if the file exists, so existing files are never replaced.
+        if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+            if (file.exists()) {
+                continue;
+            }
+            *error = QStringLiteral("Cannot write %1: %2").arg(path, file.errorString());
+            return {};
+        }
+        file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        if (file.write(data) != data.size() || !file.flush()) {
+            *error = QStringLiteral("Cannot write %1: %2").arg(path, file.errorString());
+            file.close();
+            file.remove();
+            return {};
+        }
+        return path;
+    }
+    *error = QStringLiteral("Cannot pick a free file name in %1.").arg(dir);
+    return {};
+}
+} // namespace
+
+void SyncManager::fetchAttachment(const QString &messageId, const QString &accountId,
+                                  const QString &remoteId, const QString &attachmentId,
+                                  const QString &fileName)
+{
+    const QString key = messageId + QLatin1Char('\n') + attachmentId;
+    auto fail = [&](const QString &message) {
+        emit attachmentSaved(messageId, attachmentId, {}, message);
+    };
+    if (m_activeAttachments.contains(key)) {
+        return;
+    }
+    QList<MailAccount> accounts;
+    QString error;
+    if (!m_store || !m_credentialVault || !m_store->loadAccounts(&accounts, &error)) {
+        fail(QStringLiteral("Mail storage or the desktop keyring is unavailable."));
+        return;
+    }
+    const auto it = std::find_if(accounts.cbegin(), accounts.cend(), [&](const MailAccount &a) {
+        return a.id == accountId && a.enabled;
+    });
+    if (it == accounts.cend() || remoteId.trimmed().isEmpty() || attachmentId.isEmpty()) {
+        fail(QStringLiteral("This attachment's account or message is no longer available."));
+        return;
+    }
+    const MailAccount account = *it;
+    m_activeAttachments.insert(key);
+    CredentialVault *vault = m_credentialVault;
+    QPointer<SyncManager> self(this);
+    const GmailSyncEndpoints endpoints = m_gmailEndpoints;
+    const PurelyMailSyncEndpoints imapEndpoints = m_purelyMailEndpoints;
+    m_workerPool.start(QRunnable::create(
+        [self, vault, account, messageId, remoteId, attachmentId, fileName, key, endpoints, imapEndpoints]() {
+            constexpr qsizetype kMaxAttachmentBytes = 25 * 1024 * 1024;
+            MailAttachmentResult result;
+            QString secret;
+            bool found = false;
+            QString credentialError;
+            const bool imap = account.provider == MailProvider::PurelyMail;
+            const QString kind = imap ? CredentialVault::purelyMailPasswordKind() : gmailCredentialKind(account);
+            if (!vault->load(account.id, kind, &secret, &found, &credentialError) || !found || secret.isEmpty()) {
+                result.error = QStringLiteral("The account credential is not available in the desktop keyring.");
+            } else if (imap) {
+                result = PurelyMailImapClient(imapEndpoints).fetchAttachment(account, secret, remoteId, attachmentId);
+            } else {
+                result = GmailSyncClient(endpoints).fetchAttachment(account, secret, remoteId, attachmentId);
+            }
+            secret.clear();
+            QString path;
+            if (result.succeeded && result.data.size() > kMaxAttachmentBytes) {
+                result.error = QStringLiteral("Attachment is larger than the 25 MB limit.");
+                result.succeeded = false;
+            }
+            if (result.succeeded) {
+                path = saveAttachmentFile(result.data, fileName, &result.error);
+            }
+            if (!self) {
+                return;
+            }
+            const QString err = path.isEmpty() ? (result.error.isEmpty() ? QStringLiteral("Download failed.") : result.error)
+                                               : QString{};
+            QMetaObject::invokeMethod(self, [self, messageId, attachmentId, key, path, err]() {
+                if (!self) {
+                    return;
+                }
+                self->m_activeAttachments.remove(key);
+                emit self->attachmentSaved(messageId, attachmentId, path, err);
+            }, Qt::QueuedConnection);
+        }));
+}
+
 QString SyncManager::sendMessage(const QVariantMap &draft, QString *error)
 {
     auto fail = [error](const QString &message) {
@@ -215,6 +346,26 @@ QString SyncManager::sendMessage(const QVariantMap &draft, QString *error)
     message.html = draft.value(QStringLiteral("html")).toString();
     message.inReplyTo = draft.value(QStringLiteral("inReplyTo")).toString();
     message.references = draft.value(QStringLiteral("references")).toString();
+    qint64 attachedBytes = 0;
+    for (const QString &rawPath : draft.value(QStringLiteral("attachments")).toStringList()) {
+        const QUrl asUrl(rawPath);
+        const QString path = asUrl.isLocalFile() ? asUrl.toLocalFile() : rawPath;
+        const QFileInfo info(path);
+        if (!info.isFile() || !info.isReadable()) {
+            return fail(QStringLiteral("Cannot read attachment: %1").arg(info.fileName()));
+        }
+        attachedBytes += info.size();
+        if (attachedBytes > 15 * 1024 * 1024) {
+            return fail(QStringLiteral("Attachments are limited to 15 MB in total."));
+        }
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) {
+            return fail(QStringLiteral("Cannot read attachment: %1").arg(info.fileName()));
+        }
+        message.attachments.append({info.fileName(),
+                                    QMimeDatabase().mimeTypeForFile(info).name(),
+                                    file.readAll()});
+    }
     QString messageId;
     QString buildError;
     const QByteArray rfc822 = MimeBuilder::build(message, &buildError, &messageId);

@@ -231,15 +231,47 @@ QByteArray build(OutgoingMessage m, QString *error, QString *messageIdOut)
         out += "References: " + m.references.toUtf8() + "\r\n";
     }
     out += "MIME-Version: 1.0\r\n";
+    QByteArray body;
     if (m.html.isEmpty()) {
-        out += bodyPart(QStringLiteral("text/plain"), m.plainText);
+        body += bodyPart(QStringLiteral("text/plain"), m.plainText);
     } else {
         const QByteArray boundary = "vela-" + QUuid::createUuid().toByteArray(QUuid::Id128);
-        out += "Content-Type: multipart/alternative; boundary=\"" + boundary + "\"\r\n\r\n";
+        body += "Content-Type: multipart/alternative; boundary=\"" + boundary + "\"\r\n\r\n";
         const QString plain = m.plainText.isEmpty() ? m.html : m.plainText;
-        out += "--" + boundary + "\r\n" + bodyPart(QStringLiteral("text/plain"), plain) + "\r\n";
-        out += "--" + boundary + "\r\n" + bodyPart(QStringLiteral("text/html"), m.html) + "\r\n";
-        out += "--" + boundary + "--\r\n";
+        body += "--" + boundary + "\r\n" + bodyPart(QStringLiteral("text/plain"), plain) + "\r\n";
+        body += "--" + boundary + "\r\n" + bodyPart(QStringLiteral("text/html"), m.html) + "\r\n";
+        body += "--" + boundary + "--\r\n";
+    }
+    if (m.attachments.isEmpty()) {
+        out += body;
+    } else {
+        const QByteArray mixed = "vela-m-" + QUuid::createUuid().toByteArray(QUuid::Id128);
+        out += "Content-Type: multipart/mixed; boundary=\"" + mixed + "\"\r\n\r\n";
+        out += "--" + mixed + "\r\n" + body;
+        if (!body.endsWith("\r\n")) {
+            out += "\r\n";
+        }
+        for (const OutgoingAttachment &att : std::as_const(m.attachments)) {
+            QString name = att.name;
+            name.remove(QRegularExpression(QStringLiteral("[\\x00-\\x1f\"\\\\/]")));
+            if (name.isEmpty()) {
+                name = QStringLiteral("attachment");
+            }
+            QString type = att.mimeType.toLower();
+            static const QRegularExpression okType(QStringLiteral("^[a-z0-9.+-]+/[a-z0-9.+-]+$"));
+            if (!okType.match(type).hasMatch()) {
+                type = QStringLiteral("application/octet-stream");
+            }
+            const QByteArray encName = encodeHeaderWord(name).toUtf8();
+            out += "--" + mixed + "\r\nContent-Type: " + type.toLatin1() + "; name=\"" + encName + "\"\r\n"
+                   "Content-Disposition: attachment; filename=\"" + encName + "\"\r\n"
+                   "Content-Transfer-Encoding: base64\r\n\r\n";
+            const QByteArray b64 = att.data.toBase64();
+            for (qsizetype i = 0; i < b64.size(); i += 76) {
+                out += b64.mid(i, 76) + "\r\n";
+            }
+        }
+        out += "--" + mixed + "--\r\n";
     }
     if (!out.endsWith("\r\n")) {
         out += "\r\n";

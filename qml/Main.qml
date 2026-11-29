@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 import QtQuick.Window
 
 ApplicationWindow {
@@ -949,14 +950,51 @@ ApplicationWindow {
                                 }
 
                                 Repeater {
-                                    model: insightsPanel.info ? insightsPanel.info.attachments : []
-                                    delegate: Text {
-                                        text: "📎  " + modelData.name + "  ·  "
-                                              + Math.max(1, Math.round(modelData.size / 1024)) + " KB"
-                                        color: secondaryText
-                                        font.pixelSize: 11
-                                        elide: Text.ElideMiddle
+                                    model: insightsPanel.info && insightsPanel.info.attachments
+                                           ? insightsPanel.info.attachments : []
+                                    delegate: RowLayout {
+                                        id: attRow
+                                        property string state: ""
                                         Layout.fillWidth: true
+                                        spacing: 8
+                                        Text {
+                                            text: "📎  " + modelData.name + "  ·  "
+                                                  + Math.max(1, Math.round(modelData.size / 1024)) + " KB"
+                                            color: secondaryText
+                                            font.pixelSize: 11
+                                            elide: Text.ElideMiddle
+                                            textFormat: Text.PlainText
+                                            Layout.fillWidth: true
+                                        }
+                                        Text {
+                                            visible: attRow.state.length > 0
+                                            text: attRow.state
+                                            color: attRow.state.startsWith("Saved") ? "#a6d189" : "#e78284"
+                                            font.pixelSize: 10
+                                            elide: Text.ElideMiddle
+                                            Layout.maximumWidth: 260
+                                        }
+                                        Button {
+                                            flat: true
+                                            text: "Save"
+                                            enabled: attRow.state !== "Saving…" && modelData.id !== undefined
+                                            onClicked: {
+                                                attRow.state = "Saving…"
+                                                syncManager.saveAttachment(selected.messageId, selected.accountId,
+                                                                           selected.remoteId, String(modelData.id),
+                                                                           modelData.name)
+                                            }
+                                        }
+                                        Connections {
+                                            target: syncManager
+                                            function onAttachmentSaved(messageId, attachmentId, path, error) {
+                                                if (messageId !== selected.messageId
+                                                    || attachmentId !== String(modelData.id)) {
+                                                    return
+                                                }
+                                                attRow.state = error.length > 0 ? error : "Saved to " + path
+                                            }
+                                        }
                                     }
                                 }
 
@@ -1077,6 +1115,7 @@ ApplicationWindow {
                 composeTo.clear()
                 composeSubject.clear()
                 composeBody.clear()
+                composeDialog.attachments = []
                 composeStatus.text = ""
             } else if (state === "failed") {
                 composeBusy = false
@@ -1189,6 +1228,7 @@ ApplicationWindow {
 
     Dialog {
         id: composeDialog
+        property var attachments: []
         modal: true
         anchors.centerIn: Overlay.overlay
         width: Math.min(570, window.width - 40)
@@ -1294,11 +1334,65 @@ ApplicationWindow {
                 wrapMode: TextEdit.Wrap
             }
 
+            Flow {
+                visible: composeDialog.attachments.length > 0
+                Layout.fillWidth: true
+                Layout.leftMargin: 20
+                Layout.rightMargin: 20
+                spacing: 6
+                Repeater {
+                    model: composeDialog.attachments
+                    delegate: Rectangle {
+                        radius: 8
+                        color: accentSoft
+                        implicitHeight: 26
+                        implicitWidth: chipRow.implicitWidth + 14
+                        Row {
+                            id: chipRow
+                            anchors.centerIn: parent
+                            spacing: 6
+                            Text {
+                                text: "📎 " + decodeURIComponent(String(modelData).split("/").pop())
+                                color: ink
+                                font.pixelSize: 11
+                            }
+                            Text {
+                                text: "✕"
+                                color: muted
+                                font.pixelSize: 11
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        var a = composeDialog.attachments.slice()
+                                        a.splice(index, 1)
+                                        composeDialog.attachments = a
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            FileDialog {
+                id: attachDialog
+                title: "Attach files"
+                fileMode: FileDialog.OpenFiles
+                onAccepted: composeDialog.attachments =
+                    composeDialog.attachments.concat(selectedFiles.map(f => f.toString()))
+            }
+
             RowLayout {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 62
                 Layout.leftMargin: 20
                 Layout.rightMargin: 20
+                ToolButton {
+                    text: "📎"
+                    ToolTip.text: "Attach files (15 MB max)"
+                    ToolTip.visible: hovered
+                    onClicked: attachDialog.open()
+                }
                 Text {
                     id: composeStatus
                     text: composeFrom.count === 0 ? "Add an account to send mail." : ""
@@ -1325,7 +1419,8 @@ ApplicationWindow {
                         composeBusy = true
                         composeStatus.text = "Sending…"
                         syncManager.sendMail(choice.accountId, choice.address, composeTo.text, "", "",
-                                             composeSubject.text, composeBody.text)
+                                             composeSubject.text, composeBody.text,
+                                             composeDialog.attachments)
                     }
                 }
 

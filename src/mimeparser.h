@@ -19,6 +19,9 @@ QString inspectJson(const QByteArray &rawMessage);
 // First text/html part, decoded to Unicode (untrusted; must be sanitized before display).
 QString htmlPart(const QByteArray &rawMessage);
 
+// Decoded bytes of the attachment with the id reported by inspectJson.
+bool attachmentData(const QByteArray &rawMessage, const QString &id, QByteArray *data);
+
 QString htmlToText(const QString &html);
 QByteArray decodeQuotedPrintable(const QByteArray &input);
 

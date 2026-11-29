@@ -70,7 +70,7 @@ void DaemonLink::syncNow()
 
 void DaemonLink::sendMail(const QString &accountId, const QString &from, const QString &to,
                           const QString &cc, const QString &bcc, const QString &subject,
-                          const QString &body)
+                          const QString &body, const QStringList &attachments)
 {
     auto split = [](const QString &text) {
         QJsonArray array;
@@ -94,7 +94,8 @@ void DaemonLink::sendMail(const QString &accountId, const QString &from, const Q
           {QStringLiteral("cc"), split(cc)},
           {QStringLiteral("bcc"), split(bcc)},
           {QStringLiteral("subject"), subject},
-          {QStringLiteral("body"), body}});
+          {QStringLiteral("body"), body},
+          {QStringLiteral("attachments"), QJsonArray::fromStringList(attachments)}});
 }
 
 void DaemonLink::flushActions()
@@ -113,6 +114,22 @@ void DaemonLink::fetchFullBody(const QString &messageId, const QString &accountI
           {QStringLiteral("messageId"), messageId},
           {QStringLiteral("accountId"), accountId},
           {QStringLiteral("remoteId"), remoteId}});
+}
+
+void DaemonLink::saveAttachment(const QString &messageId, const QString &accountId,
+                                const QString &remoteId, const QString &attachmentId,
+                                const QString &fileName)
+{
+    if (m_socket->state() != QLocalSocket::ConnectedState) {
+        emit attachmentSaved(messageId, attachmentId, {}, QStringLiteral("Background sync is not running."));
+        return;
+    }
+    send({{QStringLiteral("op"), QStringLiteral("fetchAttachment")},
+          {QStringLiteral("messageId"), messageId},
+          {QStringLiteral("accountId"), accountId},
+          {QStringLiteral("remoteId"), remoteId},
+          {QStringLiteral("attachmentId"), attachmentId},
+          {QStringLiteral("fileName"), fileName}});
 }
 
 void DaemonLink::cancelAccountSync(const QString &accountId)
@@ -144,6 +161,11 @@ void DaemonLink::onReadyRead()
                                       QStringLiteral("queued"), {});
         } else if (ev == QLatin1String("messagesUpdated")) {
             emit messagesUpdated();
+        } else if (ev == QLatin1String("attachment")) {
+            emit attachmentSaved(msg.value(QStringLiteral("messageId")).toString(),
+                                 msg.value(QStringLiteral("attachmentId")).toString(),
+                                 msg.value(QStringLiteral("path")).toString(),
+                                 msg.value(QStringLiteral("error")).toString());
         } else if (ev == QLatin1String("body")) {
             emit fullBodyFetched(msg.value(QStringLiteral("messageId")).toString(),
                                  msg.value(QStringLiteral("text")).toString(),

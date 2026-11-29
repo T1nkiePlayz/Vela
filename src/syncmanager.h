@@ -40,6 +40,10 @@ public:
     void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
     void cancelAccountSync(const QString &accountId) override;
     void pruneAccountTokens();
+    // Downloads one attachment into the user's Downloads folder. Never opens it.
+    void fetchAttachment(const QString &messageId, const QString &accountId,
+                         const QString &remoteId, const QString &attachmentId,
+                         const QString &fileName);
     // Validates, builds the MIME message, queues it durably and starts sending.
     // Returns the outbox id, or an empty string with *error set.
     QString sendMessage(const QVariantMap &draft, QString *error);
@@ -54,6 +58,8 @@ signals:
     // Emitted once per sync batch for unread messages never seen before (never on an account's first sync).
     void newMailArrived(const QString &title, const QString &body, int count);
     void actionsApplied();
+    void attachmentSaved(const QString &messageId, const QString &attachmentId,
+                         const QString &path, const QString &error);
     void fullBodyFetched(const QString &messageId, const QString &plainText, const QString &error,
                          const QString &insights = {});
 
@@ -87,6 +93,7 @@ private:
     QThreadPool m_workerPool;
     QSet<QString> m_activeAccounts;
     QSet<QString> m_activeSends;
+    QSet<QString> m_activeAttachments;
     QSet<QString> m_activeActionAccounts;
     QHash<QString, SyncCancellationToken> m_cancellationTokens;
     QHash<QString, ActiveBodyRequest> m_activeBodyRequests;

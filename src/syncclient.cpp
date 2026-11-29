@@ -264,6 +264,26 @@ bool findPlainTextPart(const QJsonObject &part,
     return false;
 }
 
+void collectGmailAttachments(const QJsonObject &part, QJsonArray *out, int depth, int *left)
+{
+    if (depth > 64 || *left <= 0) {
+        return;
+    }
+    --*left;
+    const QString filename = part.value(QStringLiteral("filename")).toString();
+    const QJsonObject body = part.value(QStringLiteral("body")).toObject();
+    const QString id = body.value(QStringLiteral("attachmentId")).toString();
+    if (!filename.isEmpty() && !id.isEmpty() && out->size() < 50) {
+        out->append(QJsonObject{{QStringLiteral("name"), filename.left(200)},
+                                {QStringLiteral("type"), part.value(QStringLiteral("mimeType")).toString()},
+                                {QStringLiteral("size"), body.value(QStringLiteral("size")).toInt()},
+                                {QStringLiteral("id"), id}});
+    }
+    for (const QJsonValue &child : part.value(QStringLiteral("parts")).toArray()) {
+        collectGmailAttachments(child.toObject(), out, depth + 1, left);
+    }
+}
+
 QString senderName(const QString &fromHeader, QString *address)
 {
     static const QRegularExpression addressExpression(
@@ -901,10 +921,85 @@ MailFullBodyResult GmailSyncClient::fetchPlainTextBody(
         result.plainText = hasHtml ? MimeParser::htmlToText(html)
                                    : QStringLiteral("No readable content was found in this message.");
     }
-    if (hasHtml) {
-        result.insights = HtmlSandbox::attachHtml(QStringLiteral("{}"), html);
+    QJsonArray attachments;
+    int attachmentsLeft = 4096;
+    collectGmailAttachments(payload, &attachments, 0, &attachmentsLeft);
+    if (hasHtml || !attachments.isEmpty()) {
+        const QString base = QString::fromUtf8(QJsonDocument(QJsonObject{
+            {QStringLiteral("attachments"), attachments},
+            {QStringLiteral("warnings"), QJsonArray{}},
+            {QStringLiteral("links"), QJsonArray{}},
+            {QStringLiteral("unsubscribe"), QString{}},
+            {QStringLiteral("auth"), QJsonObject{}}}).toJson(QJsonDocument::Compact));
+        result.insights = hasHtml ? HtmlSandbox::attachHtml(base, html) : base;
     }
     curl_easy_cleanup(curl);
+    result.succeeded = true;
+    return result;
+}
+
+MailAttachmentResult GmailSyncClient::fetchAttachment(const MailAccount &account,
+                                                      const QString &refreshToken,
+                                                      const QString &remoteId,
+                                                      const QString &attachmentId,
+                                                      SyncCancellationToken cancellation) const
+{
+    MailAttachmentResult result;
+    if (!validAccount(account, MailProvider::Gmail, refreshToken, &result.error)) {
+        return result;
+    }
+    if (remoteId.trimmed().isEmpty() || attachmentId.trimmed().isEmpty()
+        || account.oauthClientId.trimmed().isEmpty()) {
+        result.error = QStringLiteral("The attachment reference is incomplete.");
+        return result;
+    }
+    if (!isSafeHttpEndpoint(m_endpoints.tokenUrl) || !isSafeHttpEndpoint(m_endpoints.apiBaseUrl)) {
+        result.error = QStringLiteral("Gmail endpoints must use HTTPS except for loopback test endpoints.");
+        return result;
+    }
+    initializeCurl();
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        result.error = QStringLiteral("Cannot initialize the Gmail network client.");
+        return result;
+    }
+    RequestBudget budget;
+    QUrlQuery tokenForm;
+    tokenForm.addQueryItem(QStringLiteral("client_id"), account.oauthClientId);
+    tokenForm.addQueryItem(QStringLiteral("refresh_token"), refreshToken);
+    tokenForm.addQueryItem(QStringLiteral("grant_type"), QStringLiteral("refresh_token"));
+    const TransferResult tokenResponse = performHttp(
+        curl, m_endpoints.tokenUrl, QByteArrayLiteral("POST"),
+        tokenForm.query(QUrl::FullyEncoded).toUtf8(), {}, &budget, cancellation);
+    const QString accessToken = tokenResponse.succeeded
+        ? QJsonDocument::fromJson(tokenResponse.body).object().value(QStringLiteral("access_token")).toString()
+        : QString{};
+    if (accessToken.isEmpty()) {
+        curl_easy_cleanup(curl);
+        result.error = QStringLiteral("Gmail token refresh failed: %1").arg(tokenResponse.error);
+        return result;
+    }
+    const QUrl url = apiUrl(
+        m_endpoints.apiBaseUrl,
+        QStringLiteral("/users/me/messages/%1/attachments/%2")
+            .arg(QString::fromLatin1(QUrl::toPercentEncoding(remoteId)),
+                 QString::fromLatin1(QUrl::toPercentEncoding(attachmentId))),
+        {});
+    const TransferResult response = performHttp(curl, url, QByteArrayLiteral("GET"), {},
+                                                accessToken.toUtf8(), &budget, cancellation,
+                                                40 * 1024 * 1024);
+    curl_easy_cleanup(curl);
+    if (!response.succeeded) {
+        result.error = response.error;
+        return result;
+    }
+    const QString data = QJsonDocument::fromJson(response.body).object().value(QStringLiteral("data")).toString();
+    result.data = QByteArray::fromBase64(data.toLatin1(),
+                                         QByteArray::Base64UrlEncoding | QByteArray::IgnoreBase64DecodingErrors);
+    if (result.data.isEmpty()) {
+        result.error = QStringLiteral("Google returned an empty attachment.");
+        return result;
+    }
     result.succeeded = true;
     return result;
 }
@@ -1172,6 +1267,58 @@ MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
     batch.succeeded = true;
     imap.logout();
     return batch;
+}
+
+MailAttachmentResult PurelyMailImapClient::fetchAttachment(const MailAccount &account,
+                                                           const QString &password,
+                                                           const QString &remoteId,
+                                                           const QString &attachmentId,
+                                                           SyncCancellationToken cancellation) const
+{
+    MailAttachmentResult result;
+    bool uidValid = false;
+    const quint64 uid = remoteId.toULongLong(&uidValid);
+    if (!validAccount(account, MailProvider::PurelyMail, password, &result.error)) {
+        return result;
+    }
+    if (!uidValid || uid == 0) {
+        result.error = QStringLiteral("This message has no valid IMAP UID.");
+        return result;
+    }
+    if (!isSafeImapEndpoint(m_endpoints.imapUrl)) {
+        result.error = QStringLiteral("PurelyMail IMAP must use TLS; plaintext IMAP is allowed only on loopback.");
+        return result;
+    }
+    ImapConnection imap(kMaximumJobDurationMs, cancellation);
+    if (!imap.open(m_endpoints.imapUrl, &result.error)) {
+        return result;
+    }
+    const QList<ImapConnection::Reply> replies = imap.login(
+        account.email, password,
+        {QByteArrayLiteral("EXAMINE INBOX"),
+         QByteArrayLiteral("UID FETCH ") + QByteArray::number(uid) + QByteArrayLiteral(" (UID BODY.PEEK[])")});
+    imap.logout();
+    if (replies.size() < 3 || !replies.first().ok || !replies.at(2).ok) {
+        result.error = replies.size() >= 3 && !replies.at(2).error.isEmpty()
+            ? replies.at(2).error
+            : QStringLiteral("PurelyMail could not fetch this message (attachments over ~12 MB are not supported).");
+        return result;
+    }
+    QByteArray raw;
+    for (const QByteArray &response : replies.at(2).untagged) {
+        QList<QByteArray> prefixes;
+        const QList<QByteArray> literals = imapLiterals(response, &prefixes);
+        if (!literals.isEmpty()) {
+            raw = literals.first();
+            break;
+        }
+    }
+    if (raw.isEmpty() || !MimeParser::attachmentData(raw, attachmentId, &result.data)) {
+        result.error = QStringLiteral("The attachment could not be found in the message.");
+        return result;
+    }
+    result.succeeded = true;
+    return result;
 }
 
 MailFullBodyResult PurelyMailImapClient::fetchPlainTextBody(const MailAccount &account,

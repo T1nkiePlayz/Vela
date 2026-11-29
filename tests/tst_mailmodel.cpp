@@ -1387,6 +1387,32 @@ private slots:
                     .object().value("warnings").toArray().isEmpty());
     }
 
+    void attachmentsRoundTripThroughBuilderAndParser()
+    {
+        OutgoingMessage m;
+        m.fromAddress = "a@example.com";
+        m.to = {"b@example.com"};
+        m.subject = "files";
+        m.plainText = "see attached";
+        QByteArray payload;
+        for (int i = 0; i < 5000; ++i) {
+            payload.append(char(i % 251));
+        }
+        m.attachments.append({"report.bin", "application/octet-stream", payload});
+        QString error;
+        const QByteArray raw = MimeBuilder::build(m, &error);
+        QVERIFY2(!raw.isEmpty(), qPrintable(error));
+        QVERIFY(raw.contains("multipart/mixed"));
+        const QJsonObject insights = QJsonDocument::fromJson(MimeParser::inspectJson(raw).toUtf8()).object();
+        const QJsonArray atts = insights.value("attachments").toArray();
+        QCOMPARE(atts.size(), 1);
+        QCOMPARE(atts.at(0).toObject().value("name").toString(), QString("report.bin"));
+        QByteArray out;
+        QVERIFY(MimeParser::attachmentData(raw, atts.at(0).toObject().value("id").toString(), &out));
+        QCOMPARE(out, payload);
+        QVERIFY(!MimeParser::attachmentData(raw, "nope", &out));
+    }
+
     void mimeBuilderEncodesAndRejectsInjection()
     {
         OutgoingMessage m;

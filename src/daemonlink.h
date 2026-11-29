@@ -32,15 +32,20 @@ public:
     Q_INVOKABLE void syncNow();
     void flushActions();
     void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
+    Q_INVOKABLE void saveAttachment(const QString &messageId, const QString &accountId,
+                                    const QString &remoteId, const QString &attachmentId,
+                                    const QString &fileName);
     void cancelAccountSync(const QString &accountId) override;
     void pruneAccountTokens();
     // Recipient fields accept comma/semicolon separated addresses. The daemon
     // validates, queues durably and sends; progress arrives via mailSendStateChanged.
     Q_INVOKABLE void sendMail(const QString &accountId, const QString &from, const QString &to,
                               const QString &cc, const QString &bcc, const QString &subject,
-                              const QString &body);
+                              const QString &body, const QStringList &attachments = {});
 
 signals:
+    void attachmentSaved(const QString &messageId, const QString &attachmentId,
+                         const QString &path, const QString &error);
     void settingsChanged();
     void statusChanged();
     void messagesUpdated();

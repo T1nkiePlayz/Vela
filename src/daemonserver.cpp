@@ -31,6 +31,14 @@ DaemonServer::DaemonServer(SyncManager *sync, QObject *parent)
                           {QStringLiteral("state"), state},
                           {QStringLiteral("error"), error}}));
     });
+    connect(m_sync, &SyncManager::attachmentSaved, this,
+            [this](const QString &id, const QString &attId, const QString &path, const QString &error) {
+        broadcast(encode({{QStringLiteral("ev"), QStringLiteral("attachment")},
+                          {QStringLiteral("messageId"), id},
+                          {QStringLiteral("attachmentId"), attId},
+                          {QStringLiteral("path"), path},
+                          {QStringLiteral("error"), error}}));
+    });
     connect(m_sync, &SyncManager::messagesUpdated, this, [this]() {
         broadcast(encode({{QStringLiteral("ev"), QStringLiteral("messagesUpdated")}}));
     });
@@ -100,6 +108,12 @@ void DaemonServer::onReadyRead(QLocalSocket *socket)
             m_sync->fetchFullBody(msg.value(QStringLiteral("messageId")).toString(),
                                   msg.value(QStringLiteral("accountId")).toString(),
                                   msg.value(QStringLiteral("remoteId")).toString());
+        } else if (op == QLatin1String("fetchAttachment")) {
+            m_sync->fetchAttachment(msg.value(QStringLiteral("messageId")).toString(),
+                                    msg.value(QStringLiteral("accountId")).toString(),
+                                    msg.value(QStringLiteral("remoteId")).toString(),
+                                    msg.value(QStringLiteral("attachmentId")).toString(),
+                                    msg.value(QStringLiteral("fileName")).toString());
         } else if (op == QLatin1String("send")) {
             QString sendError;
             const QString outboxId = m_sync->sendMessage(msg.toVariantMap(), &sendError);

@@ -32,6 +32,12 @@ struct MailFullBodyResult {
     bool succeeded = false;
 };
 
+struct MailAttachmentResult {
+    QByteArray data;
+    QString error;
+    bool succeeded = false;
+};
+
 struct MailActionItem {
     qint64 seq = 0;
     QString remoteId;
@@ -82,6 +88,9 @@ public:
                                           const QString &cachedAccessToken = {},
                                           const QDateTime &cachedAccessTokenExpiresAt = {},
                                           SyncCancellationToken cancellation = {}) const;
+    MailAttachmentResult fetchAttachment(const MailAccount &account, const QString &refreshToken,
+                                         const QString &remoteId, const QString &attachmentId,
+                                         SyncCancellationToken cancellation = {}) const;
     MailActionResult applyActions(const MailAccount &account, const QString &refreshToken,
                                   const QList<MailActionItem> &items,
                                   const QString &cachedAccessToken = {},
@@ -113,6 +122,10 @@ public:
                                           const QString &password,
                                           const QString &remoteId,
                                           SyncCancellationToken cancellation = {}) const;
+    // attachmentId is the part id reported in the message insights.
+    MailAttachmentResult fetchAttachment(const MailAccount &account, const QString &password,
+                                         const QString &remoteId, const QString &attachmentId,
+                                         SyncCancellationToken cancellation = {}) const;
     MailActionResult applyActions(const MailAccount &account, const QString &password,
                                   const QList<MailActionItem> &items,
                                   SyncCancellationToken cancellation = {}) const;

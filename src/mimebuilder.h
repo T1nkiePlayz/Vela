@@ -2,8 +2,15 @@
 
 #include <QByteArray>
 #include <QDateTime>
+#include <QList>
 #include <QString>
 #include <QStringList>
+
+struct OutgoingAttachment {
+    QString name;
+    QString mimeType;
+    QByteArray data;
+};
 
 struct OutgoingMessage {
     QString fromAddress;
@@ -18,6 +25,7 @@ struct OutgoingMessage {
     QString references;
     QString messageId; // generated when empty
     QDateTime date;    // now when invalid
+    QList<OutgoingAttachment> attachments;
 };
 
 namespace MimeBuilder {
