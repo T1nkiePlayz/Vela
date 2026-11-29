@@ -1,6 +1,7 @@
 #include "app_paths.h"
 #include "credentialvault.h"
 #include "daemonserver.h"
+#include "imapidlewatcher.h"
 #include "mailstore.h"
 #include "notifier.h"
 #include "syncmanager.h"
@@ -88,6 +89,10 @@ int main(int argc, char *argv[])
                      [&notifier](const QString &title, const QString &body, int) {
                          notifier.notifyNewMail(title, body);
                      });
+    IdleCoordinator idle(&store, &vault, PurelyMailSyncEndpoints{}.imapUrl);
+    QObject::connect(&idle, &IdleCoordinator::syncRequested, &sync, &SyncManager::syncNow);
+    QObject::connect(&sync, &SyncManager::messagesUpdated, &idle, &IdleCoordinator::refresh);
+    idle.refresh();
     DaemonServer server(&sync);
     if (!server.listen(&error)) {
         std::fprintf(stderr, "%s\n", qPrintable(error));

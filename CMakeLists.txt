@@ -57,6 +57,8 @@ qt_add_executable(veladaemon
     src/mailstore.h
     src/imapconnection.cpp
     src/imapconnection.h
+    src/imapidlewatcher.cpp
+    src/imapidlewatcher.h
     src/mimeparser.cpp
     src/mimeparser.h
     src/mimebuilder.cpp
@@ -126,6 +128,8 @@ if(BUILD_TESTING)
         src/mailmodel.h
         src/imapconnection.cpp
         src/imapconnection.h
+        src/imapidlewatcher.cpp
+        src/imapidlewatcher.h
         src/mimeparser.cpp
         src/mimeparser.h
         src/mimebuilder.cpp

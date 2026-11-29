@@ -3,6 +3,7 @@
 #include "credentialvault.h"
 #include "gmailidentityverifier.h"
 #include "gmailoauthsession.h"
+#include "imapidlewatcher.h"
 #include "mailmodel.h"
 #include "mailstore.h"
 #include "syncclient.h"
@@ -381,8 +382,17 @@ public:
         return QUrl(QStringLiteral("imap://127.0.0.1:%1/INBOX").arg(m_server.serverPort()));
     }
     QList<QByteArray> commands() const { return m_commands; }
+    void pushExists(int count)
+    {
+        if (m_idleSocket) {
+            m_idleSocket->write("* " + QByteArray::number(count) + " EXISTS\r\n");
+            m_idleSocket->flush();
+        }
+    }
 
 private:
+    QTcpSocket *m_idleSocket = nullptr;
+    QByteArray m_idleTag;
     void handleCommand(QTcpSocket *socket, const QByteArray &line)
     {
         const QList<QByteArray> pieces = line.split(' ');
@@ -431,6 +441,14 @@ private:
                        + ")\r\n";
             }
             socket->write(out + tag + " OK fetch completed\r\n");
+        } else if (command == "IDLE") {
+            m_idleSocket = socket;
+            m_idleTag = tag;
+            socket->write("+ idling\r\n");
+        } else if (line.toUpper() == "DONE") {
+            if (m_idleSocket) {
+                m_idleSocket->write(m_idleTag + " OK idle terminated\r\n");
+            }
         } else if (command == "LOGOUT") {
             socket->write("* BYE\r\n" + tag + " OK logout\r\n");
         } else {
@@ -1232,6 +1250,31 @@ private slots:
         QVERIFY(waitForWorker(finished, worker));
         QVERIFY2(result.succeeded, qPrintable(result.error));
         QCOMPARE(result.plainText, QStringLiteral("Café plain"));
+    }
+
+    void imapIdleWatcherReportsPushedMailAndRenews()
+    {
+        MockImapServer imap;
+        QVERIFY(imap.isListening());
+        ImapIdleWatcher watcher(imap.url(), QStringLiteral("user@example.test"),
+                                QStringLiteral("p\"w"));
+        QSignalSpy started(&watcher, &ImapIdleWatcher::idleStarted);
+        QSignalSpy pushed(&watcher, &ImapIdleWatcher::mailPushed);
+        watcher.setRenewIntervalMs(150);
+        watcher.start();
+        QTRY_VERIFY_WITH_TIMEOUT(started.count() >= 1, 5000);
+        imap.pushExists(3); // not newer than the 3 reported at EXAMINE
+        QTest::qWait(50);
+        QCOMPARE(pushed.count(), 0);
+        imap.pushExists(4);
+        QTRY_COMPARE_WITH_TIMEOUT(pushed.count(), 1, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(started.count() >= 2, 3000); // renewed via DONE
+        bool sawQuotedLogin = false;
+        for (const QByteArray &command : imap.commands()) {
+            sawQuotedLogin = sawQuotedLogin || command.contains("LOGIN \"user@example.test\" \"p\\\"w\"");
+        }
+        QVERIFY(sawQuotedLogin);
+        watcher.stop();
     }
 
     void actionQueueCoalescesAndPurelyMailAppliesActions()
