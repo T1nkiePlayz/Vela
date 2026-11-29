@@ -200,6 +200,7 @@ QHash<QString, qint64> MailStore::loadSnoozes() const
 {
     QHash<QString, qint64> out;
     QSqlQuery query(m_database);
+    query.exec(QStringLiteral("DELETE FROM snoozes WHERE message_id NOT IN (SELECT id FROM messages)"));
     if (query.exec(QStringLiteral("SELECT message_id, until FROM snoozes"))) {
         while (query.next()) {
             out.insert(query.value(0).toString(), query.value(1).toLongLong());
@@ -1189,9 +1190,6 @@ bool MailStore::initializeSchema(QString *error)
         QSqlQuery schema(m_database);
         if (!schema.exec(QStringLiteral(
                 "CREATE TABLE IF NOT EXISTS snoozes (message_id TEXT PRIMARY KEY, until INTEGER NOT NULL)"))
-            || !schema.exec(QStringLiteral(
-                "CREATE TRIGGER IF NOT EXISTS snoozes_cleanup AFTER DELETE ON messages "
-                "BEGIN DELETE FROM snoozes WHERE message_id = old.id; END"))
             || !schema.exec(QStringLiteral("PRAGMA user_version=11"))) {
             assignError(error, QStringLiteral("Cannot migrate snoozes"), schema.lastError());
             return false;
