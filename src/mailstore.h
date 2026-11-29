@@ -4,6 +4,7 @@
 
 #include <QList>
 #include <QSqlDatabase>
+#include <QHash>
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
@@ -29,6 +30,9 @@ public:
     // Saves a message at the top of the list (used for local Sent copies).
     bool addLocalMessage(const QVariantMap &message, QString *error = nullptr);
     // Deletes a message that exists only locally (no remote id), e.g. a draft.
+    // Snooze: local-only "hide until" times (epoch ms); until <= 0 clears.
+    QHash<QString, qint64> loadSnoozes() const;
+    bool setSnooze(const QString &messageId, qint64 untilMs);
     bool deleteLocalMessage(const QString &messageId);
     bool saveMessages(const QList<QVariantMap> &messages, QString *error = nullptr);
     bool saveMessage(const QVariantMap &message, int sortOrder, QString *error = nullptr);

@@ -1,3 +1,5 @@
+#include <QHash>
+#include <QTimer>
 #pragma once
 
 #include <QAbstractListModel>
@@ -59,6 +61,8 @@ public:
     Q_INVOKABLE void toggleStar(const QString &id);
     Q_INVOKABLE void toggleRead(const QString &id);
     Q_INVOKABLE void archive(const QString &id);
+    // Hides an inbox message until untilMs (epoch ms); 0 un-snoozes. Local only.
+    Q_INVOKABLE void snooze(const QString &id, double untilMs);
     Q_INVOKABLE void moveToTrash(const QString &id);
     Q_INVOKABLE void sendMessage(const QString &to, const QString &subject, const QString &body);
     Q_INVOKABLE void reload();
@@ -113,6 +117,12 @@ private:
     void queueAction(const Message &message, const QString &kind, bool value);
     void moveToFolder(const QString &id, const QString &folder, const QString &kind);
 
+    bool isSnoozed(const Message &message) const;
+    void armSnoozeTimer();
+    void wakeSnoozed();
+
+    QHash<QString, qint64> m_snoozes;
+    QTimer m_snoozeTimer;
     MailStore *m_store = nullptr;
     QVector<Message> m_messages;
     QVector<int> m_visibleRows;

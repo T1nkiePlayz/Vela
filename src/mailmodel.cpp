@@ -1,3 +1,4 @@
+#include <QTimer>
 #include <QUuid>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -12,6 +13,8 @@ MailModel::MailModel(MailStore *store, QObject *parent)
     : QAbstractListModel(parent)
     , m_store(store)
 {
+    m_snoozeTimer.setSingleShot(true);
+    connect(&m_snoozeTimer, &QTimer::timeout, this, &MailModel::wakeSnoozed);
     m_messages = {
         {
             QStringLiteral("maya-launch"),
@@ -282,9 +285,9 @@ QVariantList MailModel::suggestContacts(const QString &text) const
 int MailModel::unreadForFolder(const QString &folderName) const
 {
     return static_cast<int>(std::count_if(m_messages.cbegin(), m_messages.cend(),
-        [&folderName](const Message &message) {
-            const bool inFolder = folderName == QStringLiteral("all")
-                ? message.folder == QStringLiteral("inbox")
+        [this, &folderName](const Message &message) {
+            const bool inFolder = folderName == QStringLiteral("all") || folderName == QStringLiteral("inbox")
+                ? message.folder == QStringLiteral("inbox") && !isSnoozed(message)
                 : folderName == QStringLiteral("starred")
                     ? message.starred && message.folder != QStringLiteral("drafts")
                     : message.folder == folderName;
@@ -299,7 +302,10 @@ void MailModel::setFolder(const QString &folderName)
         QStringLiteral("starred"),
         QStringLiteral("sent"),
         QStringLiteral("drafts"),
-        QStringLiteral("all")
+        QStringLiteral("all"),
+        QStringLiteral("archive"),
+        QStringLiteral("trash"),
+        QStringLiteral("snoozed")
     };
     if (!folders.contains(folderName) || folderName == m_folder) {
         return;
@@ -628,8 +634,73 @@ void MailModel::reload()
     m_selectedId = indexForId(selectedId) >= 0
                        ? selectedId
                        : (m_messages.isEmpty() ? QString{} : m_messages.first().id);
+    if (m_store) {
+        m_snoozes = m_store->loadSnoozes();
+    }
     rebuildVisibleRows();
+    armSnoozeTimer();
     emit selectedMessageChanged();
+    emit unreadCountChanged();
+}
+
+bool MailModel::isSnoozed(const Message &message) const
+{
+    const auto it = m_snoozes.constFind(message.id);
+    return it != m_snoozes.constEnd() && it.value() > QDateTime::currentMSecsSinceEpoch();
+}
+
+void MailModel::snooze(const QString &id, double untilMs)
+{
+    const int index = indexForId(id);
+    if (index < 0 || !m_store || m_messages.at(index).folder != QLatin1String("inbox")) {
+        return;
+    }
+    const qint64 until = untilMs > QDateTime::currentMSecsSinceEpoch() ? static_cast<qint64>(untilMs) : 0;
+    if (!m_store->setSnooze(id, until)) {
+        return;
+    }
+    if (until > 0) {
+        m_snoozes.insert(id, until);
+    } else {
+        m_snoozes.remove(id);
+    }
+    rebuildVisibleRows();
+    armSnoozeTimer();
+    emit selectedMessageChanged();
+    emit unreadCountChanged();
+}
+
+void MailModel::armSnoozeTimer()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    qint64 next = 0;
+    for (const qint64 until : std::as_const(m_snoozes)) {
+        if (until > now && (next == 0 || until < next)) {
+            next = until;
+        }
+    }
+    if (next == 0) {
+        m_snoozeTimer.stop();
+        return;
+    }
+    m_snoozeTimer.start(static_cast<int>(std::min<qint64>(next - now + 50, 24LL * 24 * 3600 * 1000)));
+}
+
+void MailModel::wakeSnoozed()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (auto it = m_snoozes.begin(); it != m_snoozes.end();) {
+        if (it.value() <= now) {
+            if (m_store) {
+                m_store->setSnooze(it.key(), 0);
+            }
+            it = m_snoozes.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    rebuildVisibleRows();
+    armSnoozeTimer();
     emit unreadCountChanged();
 }
 
@@ -637,7 +708,9 @@ bool MailModel::matches(const Message &message) const
 {
     bool inFolder = false;
     if (m_folder == QStringLiteral("all") || m_folder == QStringLiteral("inbox")) {
-        inFolder = message.folder == QStringLiteral("inbox");
+        inFolder = message.folder == QStringLiteral("inbox") && !isSnoozed(message);
+    } else if (m_folder == QStringLiteral("snoozed")) {
+        inFolder = message.folder == QStringLiteral("inbox") && isSnoozed(message);
     } else if (m_folder == QStringLiteral("starred")) {
         inFolder = message.starred && message.folder != QStringLiteral("drafts");
     } else {

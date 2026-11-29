@@ -196,6 +196,31 @@ bool MailStore::addLocalMessage(const QVariantMap &message, QString *error)
     return saveMessage(message, order, error);
 }
 
+QHash<QString, qint64> MailStore::loadSnoozes() const
+{
+    QHash<QString, qint64> out;
+    QSqlQuery query(m_database);
+    if (query.exec(QStringLiteral("SELECT message_id, until FROM snoozes"))) {
+        while (query.next()) {
+            out.insert(query.value(0).toString(), query.value(1).toLongLong());
+        }
+    }
+    return out;
+}
+
+bool MailStore::setSnooze(const QString &messageId, qint64 untilMs)
+{
+    QSqlQuery query(m_database);
+    if (untilMs <= 0) {
+        query.prepare(QStringLiteral("DELETE FROM snoozes WHERE message_id=:id"));
+    } else {
+        query.prepare(QStringLiteral("INSERT OR REPLACE INTO snoozes (message_id, until) VALUES (:id, :until)"));
+        query.bindValue(QStringLiteral(":until"), untilMs);
+    }
+    query.bindValue(QStringLiteral(":id"), messageId);
+    return query.exec();
+}
+
 bool MailStore::deleteLocalMessage(const QString &messageId)
 {
     QSqlQuery query(m_database);
@@ -898,7 +923,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 10) {
+    if (version > 11) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -1157,6 +1182,18 @@ bool MailStore::initializeSchema(QString *error)
         if (!schema.exec(QStringLiteral("ALTER TABLE outbox ADD COLUMN send_at INTEGER NOT NULL DEFAULT 0"))
             || !schema.exec(QStringLiteral("PRAGMA user_version=10"))) {
             assignError(error, QStringLiteral("Cannot migrate outbox schedule"), schema.lastError());
+            return false;
+        }
+    }
+    if (version < 11) {
+        QSqlQuery schema(m_database);
+        if (!schema.exec(QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS snoozes (message_id TEXT PRIMARY KEY, until INTEGER NOT NULL)"))
+            || !schema.exec(QStringLiteral(
+                "CREATE TRIGGER IF NOT EXISTS snoozes_cleanup AFTER DELETE ON messages "
+                "BEGIN DELETE FROM snoozes WHERE message_id = old.id; END"))
+            || !schema.exec(QStringLiteral("PRAGMA user_version=11"))) {
+            assignError(error, QStringLiteral("Cannot migrate snoozes"), schema.lastError());
             return false;
         }
     }

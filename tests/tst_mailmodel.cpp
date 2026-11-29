@@ -707,6 +707,27 @@ private slots:
         QVERIFY(model.loadDraft(id).isEmpty());
     }
 
+    void snoozeHidesFromInboxUntilDue()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        MailModel model(&store);
+        const int before = model.rowCount();
+        QVERIFY(before > 0);
+        const QString id = model.data(model.index(0), MailModel::IdRole).toString();
+        model.snooze(id, QDateTime::currentMSecsSinceEpoch() + 3600000);
+        QCOMPARE(model.rowCount(), before - 1);
+        model.setFolder(QStringLiteral("snoozed"));
+        QCOMPARE(model.rowCount(), 1);
+        model.snooze(id, 0);
+        QCOMPARE(model.rowCount(), 0);
+        model.setFolder(QStringLiteral("inbox"));
+        QCOMPARE(model.rowCount(), before);
+    }
+
     void startsWithInboxMessages()
     {
         MailModel model;

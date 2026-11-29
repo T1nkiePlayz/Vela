@@ -50,6 +50,9 @@ ApplicationWindow {
         case "sent": return "Sent"
         case "drafts": return "Drafts"
         case "all": return "All mail"
+        case "snoozed": return "Snoozed"
+        case "archive": return "Archive"
+        case "trash": return "Trash"
         default: return "Inbox"
         }
     }
@@ -152,6 +155,7 @@ ApplicationWindow {
                     model: [
                         { key: "inbox", label: "Inbox", icon: "▣" },
                         { key: "starred", label: "Starred", icon: "☆" },
+                        { key: "snoozed", label: "Snoozed", icon: "☾" },
                         { key: "sent", label: "Sent", icon: "↗" },
                         { key: "drafts", label: "Drafts", icon: "▤" },
                         { key: "archive", label: "Archive", icon: "▥" },
@@ -782,6 +786,23 @@ ApplicationWindow {
                                     ToolTip.text: selected.unread ? "Mark as read" : "Mark as unread"
                                     palette.buttonText: muted
                                     onClicked: mailbox.toggleRead(selected.messageId)
+                                }
+
+                                ToolButton {
+                                    visible: Boolean(selected.messageId) && selected.messageFolder === "inbox"
+                                    text: "☾"
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "Snooze"
+                                    palette.buttonText: muted
+                                    onClicked: snoozeMenu.popup()
+                                    Menu {
+                                        id: snoozeMenu
+                                        MenuItem { text: "Later today (3 hours)"; onTriggered: mailbox.snooze(selected.messageId, Date.now() + 3 * 3600000) }
+                                        MenuItem { text: "This evening 6 pm"; onTriggered: mailbox.snooze(selected.messageId, laterTime("evening")) }
+                                        MenuItem { text: "Tomorrow 8 am"; onTriggered: mailbox.snooze(selected.messageId, laterTime("morning")) }
+                                        MenuItem { text: "Monday 8 am"; onTriggered: mailbox.snooze(selected.messageId, laterTime("monday")) }
+                                        MenuItem { text: "Un-snooze"; onTriggered: mailbox.snooze(selected.messageId, 0) }
+                                    }
                                 }
 
                                 ToolButton {
