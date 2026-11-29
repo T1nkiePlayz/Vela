@@ -378,6 +378,12 @@ QString SyncManager::sendMessage(const QVariantMap &draft, QString *error)
         return fail(QStringLiteral("The message is too large to send."));
     }
     const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    // Send later: an absolute time, at most a year out. Anything in the past just sends.
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    qint64 sendAt = draft.value(QStringLiteral("sendAt")).toLongLong();
+    if (sendAt <= nowMs || sendAt > nowMs + 366LL * 24 * 3600 * 1000) {
+        sendAt = 0;
+    }
     QString storeError;
     if (!m_store->enqueueOutbox({{QStringLiteral("id"), id},
                                  {QStringLiteral("accountId"), accountId},
@@ -385,6 +391,7 @@ QString SyncManager::sendMessage(const QVariantMap &draft, QString *error)
                                  {QStringLiteral("recipients"), MimeBuilder::envelopeRecipients(message)},
                                  {QStringLiteral("envelopeFrom"), message.fromAddress},
                                  {QStringLiteral("subject"), message.subject},
+                                 {QStringLiteral("sendAt"), sendAt},
                                  {QStringLiteral("rfc822"), rfc822}},
                                 &storeError)) {
         return fail(storeError);
@@ -392,19 +399,35 @@ QString SyncManager::sendMessage(const QVariantMap &draft, QString *error)
     emit sendStateChanged(id, QStringLiteral("queued"), {});
     QSettings().sync();
     const int delaySeconds = std::clamp(QSettings().value(QStringLiteral("send/undoSeconds"), 10).toInt(), 0, 60);
-    if (delaySeconds == 0) {
-        startSend(id);
-    } else {
-        m_delayedSends.insert(id);
-        QPointer<SyncManager> self(this);
-        QTimer::singleShot(delaySeconds * 1000, this, [self, id]() {
-            if (self) {
-                self->m_delayedSends.remove(id);
-                self->startSend(id);
-            }
-        });
-    }
+    const qint64 delayMs = std::max<qint64>(delaySeconds * 1000LL, sendAt > 0 ? sendAt - nowMs : 0);
+    scheduleSend(id, delayMs);
     return id;
+}
+
+void SyncManager::scheduleSend(const QString &id, qint64 delayMs)
+{
+    if (delayMs <= 0) {
+        startSend(id);
+        return;
+    }
+    if (m_delayedSends.contains(id)) {
+        return;
+    }
+    m_delayedSends.insert(id);
+    QPointer<SyncManager> self(this);
+    // Timers cap at ~24 days; re-arm in chunks so far-future sends still fire.
+    const int chunk = int(std::min<qint64>(delayMs, 24LL * 3600 * 1000));
+    QTimer::singleShot(chunk, this, [self, id, delayMs, chunk]() {
+        if (!self) {
+            return;
+        }
+        self->m_delayedSends.remove(id);
+        if (delayMs > chunk) {
+            self->scheduleSend(id, delayMs - chunk);
+        } else {
+            self->startSend(id);
+        }
+    });
 }
 
 bool SyncManager::cancelSend(const QString &outboxId)
@@ -424,7 +447,8 @@ void SyncManager::retryQueuedSends()
     }
     for (const QString &id : m_store->outboxIdsInState(QStringLiteral("queued"))) {
         if (!m_delayedSends.contains(id)) {
-            startSend(id);
+            const qint64 sendAt = m_store->outboxSendAt(id);
+            scheduleSend(id, sendAt > 0 ? sendAt - QDateTime::currentMSecsSinceEpoch() : 0);
         }
     }
 }

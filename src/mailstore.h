@@ -57,6 +57,8 @@ public:
     bool setOutboxState(const QString &id, const QString &state, const QString &errorText,
                         const QString &remoteId = {}, bool countAttempt = false,
                         QString *error = nullptr);
+    // Epoch milliseconds a queued message is scheduled for (0 = as soon as the undo window ends).
+    qint64 outboxSendAt(const QString &id) const;
     // Cancels a message that has not started sending. False if it already left the queue.
     bool cancelQueuedOutbox(const QString &id);
     bool recoverInterruptedSends(QString *error = nullptr);

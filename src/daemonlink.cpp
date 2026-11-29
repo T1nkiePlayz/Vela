@@ -70,7 +70,7 @@ void DaemonLink::syncNow()
 
 void DaemonLink::sendMail(const QString &accountId, const QString &from, const QString &to,
                           const QString &cc, const QString &bcc, const QString &subject,
-                          const QString &body, const QStringList &attachments, const QString &html)
+                          const QString &body, const QStringList &attachments, const QString &html, double sendAtMs)
 {
     auto split = [](const QString &text) {
         QJsonArray array;
@@ -96,6 +96,7 @@ void DaemonLink::sendMail(const QString &accountId, const QString &from, const Q
           {QStringLiteral("subject"), subject},
           {QStringLiteral("body"), body},
           {QStringLiteral("html"), html},
+          {QStringLiteral("sendAt"), qint64(sendAtMs)},
           {QStringLiteral("attachments"), QJsonArray::fromStringList(attachments)}});
 }
 

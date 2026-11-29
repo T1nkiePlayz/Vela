@@ -46,7 +46,7 @@ public:
     Q_INVOKABLE void sendMail(const QString &accountId, const QString &from, const QString &to,
                               const QString &cc, const QString &bcc, const QString &subject,
                               const QString &body, const QStringList &attachments = {},
-                              const QString &html = {});
+                              const QString &html = {}, double sendAtMs = 0);
 
 signals:
     void attachmentSaved(const QString &messageId, const QString &attachmentId,

@@ -1103,21 +1103,62 @@ ApplicationWindow {
 
     property bool composeBusy: false
     property string composePendingId: ""
+    property double composeScheduledAt: 0
+    property var scheduledSends: []
+
+    function resetCompose() {
+        composeBusy = false
+        composePendingId = ""
+        composeScheduledAt = 0
+        composeDialog.close()
+        composeTo.clear()
+        composeCc.clear()
+        composeBcc.clear()
+        composeSubject.clear()
+        composeBody.clear()
+        composeDialog.attachments = []
+        composeStatus.text = ""
+    }
+
+    function submitCompose(sendAt) {
+        var choice = composeFrom.model[composeFrom.currentIndex]
+        composeBusy = true
+        composeScheduledAt = sendAt
+        composeStatus.text = sendAt > 0 ? "Scheduling…" : "Sending…"
+        syncManager.sendMail(choice.accountId, choice.address, composeTo.text, composeCc.text, composeBcc.text,
+                             composeSubject.text,
+                             composeFormatter.plain(composeBody.textDocument),
+                             composeDialog.attachments,
+                             composeFormatter.html(composeBody.textDocument), sendAt)
+    }
+
+    function laterTime(kind) {
+        var d = new Date()
+        if (kind === "hour") {
+            d.setTime(d.getTime() + 3600 * 1000)
+        } else if (kind === "evening") {
+            d.setHours(18, 0, 0, 0)
+            if (d.getTime() < Date.now() + 60000) d.setDate(d.getDate() + 1)
+        } else if (kind === "morning") {
+            d.setDate(d.getDate() + 1)
+            d.setHours(8, 0, 0, 0)
+        } else if (kind === "monday") {
+            d.setDate(d.getDate() + ((8 - d.getDay()) % 7 || 7))
+            d.setHours(8, 0, 0, 0)
+        }
+        return d.getTime()
+    }
 
     Connections {
         target: syncManager
         function onMailSendStateChanged(id, state, error) {
+            if (state !== "queued" && scheduledSends.some(x => x.id === id))
+                scheduledSends = scheduledSends.filter(x => x.id !== id)
             if (!composeBusy)
                 return
             if (state === "sent") {
                 mailbox.sendMessage(composeTo.text, composeSubject.text, composeFormatter.plain(composeBody.textDocument))
-                composeBusy = false
-                composeDialog.close()
-                composeTo.clear()
-                composeSubject.clear()
-                composeBody.clear()
-                composeDialog.attachments = []
-                composeStatus.text = ""
+                resetCompose()
             } else if (state === "cancelled") {
                 composeBusy = false
                 composePendingId = ""
@@ -1132,6 +1173,11 @@ ApplicationWindow {
             } else if (state === "uncertain") {
                 composeBusy = false
                 composeStatus.text = "Delivery unknown (" + error + ") — check your Sent folder before resending."
+            } else if (state === "queued" && error.length === 0 && composeScheduledAt > 0) {
+                var list = scheduledSends.slice()
+                list.push({ id: id, subject: composeSubject.text || "(no subject)", at: composeScheduledAt })
+                scheduledSends = list
+                resetCompose()
             } else if (state === "queued" && error.length === 0) {
                 composePendingId = id
                 composeStatus.text = syncManager.undoSendSeconds > 0
@@ -1310,9 +1356,52 @@ ApplicationWindow {
         }
     }
 
+    Rectangle {
+        visible: scheduledSends.length > 0
+        z: 50
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 16
+        width: Math.min(460, parent.width - 32)
+        height: schedCol.implicitHeight + 16
+        radius: 12
+        color: surface
+        border.width: 1
+        border.color: line
+        Column {
+            id: schedCol
+            anchors.fill: parent
+            anchors.margins: 8
+            spacing: 4
+            Repeater {
+                model: scheduledSends
+                delegate: RowLayout {
+                    width: schedCol.width
+                    Text {
+                        text: "Scheduled \u2022 " + modelData.subject + " \u2022 "
+                              + new Date(modelData.at).toLocaleString(Qt.locale(), Locale.ShortFormat)
+                        color: ink
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                    Button {
+                        text: "Cancel"
+                        flat: true
+                        onClicked: {
+                            syncManager.undoSend(modelData.id)
+                            scheduledSends = scheduledSends.filter(x => x.id !== modelData.id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Dialog {
         id: composeDialog
         property var attachments: []
+        property bool showCc: false
         modal: true
         anchors.centerIn: Overlay.overlay
         width: Math.min(570, window.width - 40)
@@ -1429,6 +1518,35 @@ ApplicationWindow {
                 }
             }
             Rectangle { Layout.fillWidth: true; height: 1; color: line }
+
+            TextField {
+                id: composeCc
+                visible: composeDialog.showCc
+                Layout.fillWidth: true
+                Layout.leftMargin: 22
+                Layout.rightMargin: 22
+                Layout.preferredHeight: visible ? 43 : 0
+                placeholderText: "Cc"
+                background: null
+                color: ink
+                font.pixelSize: 12
+                inputMethodHints: Qt.ImhEmailCharactersOnly
+            }
+            Rectangle { visible: composeDialog.showCc; Layout.fillWidth: true; height: 1; color: line }
+            TextField {
+                id: composeBcc
+                visible: composeDialog.showCc
+                Layout.fillWidth: true
+                Layout.leftMargin: 22
+                Layout.rightMargin: 22
+                Layout.preferredHeight: visible ? 43 : 0
+                placeholderText: "Bcc"
+                background: null
+                color: ink
+                font.pixelSize: 12
+                inputMethodHints: Qt.ImhEmailCharactersOnly
+            }
+            Rectangle { visible: composeDialog.showCc; Layout.fillWidth: true; height: 1; color: line }
 
             TextField {
                 id: composeSubject
@@ -1553,6 +1671,14 @@ ApplicationWindow {
                 Layout.leftMargin: 20
                 Layout.rightMargin: 20
                 ToolButton {
+                    text: "Cc"
+                    checkable: true
+                    checked: composeDialog.showCc
+                    ToolTip.text: "Show Cc and Bcc"
+                    ToolTip.visible: hovered
+                    onClicked: composeDialog.showCc = checked
+                }
+                ToolButton {
                     text: "📎"
                     ToolTip.text: "Attach files (15 MB max)"
                     ToolTip.visible: hovered
@@ -1585,15 +1711,21 @@ ApplicationWindow {
                         radius: 10
                         color: parent.enabled ? (parent.down ? (darkMode ? "#b4befe" : "#6047c8") : accent) : (darkMode ? "#45475a" : "#c8c3dc")
                     }
-                    onClicked: {
-                        var choice = composeFrom.model[composeFrom.currentIndex]
-                        composeBusy = true
-                        composeStatus.text = "Sending…"
-                        syncManager.sendMail(choice.accountId, choice.address, composeTo.text, "", "",
-                                             composeSubject.text,
-                                             composeFormatter.plain(composeBody.textDocument),
-                                             composeDialog.attachments,
-                                             composeFormatter.html(composeBody.textDocument))
+                    onClicked: submitCompose(0)
+                }
+                Button {
+                    text: "\u25be"
+                    flat: true
+                    enabled: composeSend.enabled
+                    ToolTip.text: "Send later"
+                    ToolTip.visible: hovered
+                    onClicked: laterMenu.popup()
+                    Menu {
+                        id: laterMenu
+                        MenuItem { text: "In 1 hour"; onTriggered: submitCompose(laterTime("hour")) }
+                        MenuItem { text: "This evening, 6 pm"; onTriggered: submitCompose(laterTime("evening")) }
+                        MenuItem { text: "Tomorrow, 8 am"; onTriggered: submitCompose(laterTime("morning")) }
+                        MenuItem { text: "Monday, 8 am"; onTriggered: submitCompose(laterTime("monday")) }
                     }
                 }
 

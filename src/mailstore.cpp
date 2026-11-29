@@ -627,8 +627,9 @@ bool MailStore::enqueueOutbox(const QVariantMap &item, QString *error)
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
         "INSERT INTO outbox (id, account_id, message_id, recipients, envelope_from, subject, rfc822, "
-        "state, created_at, updated_at) VALUES (:id, :account, :mid, :rcpt, :from, :subject, :raw, "
-        "'queued', :now, :now)"));
+        "state, created_at, updated_at, send_at) VALUES (:id, :account, :mid, :rcpt, :from, :subject, :raw, "
+        "'queued', :now, :now, :sendAt)"));
+    query.bindValue(QStringLiteral(":sendAt"), item.value(QStringLiteral("sendAt")).toLongLong());
     query.bindValue(QStringLiteral(":id"), item.value(QStringLiteral("id")));
     query.bindValue(QStringLiteral(":account"), item.value(QStringLiteral("accountId")));
     query.bindValue(QStringLiteral(":mid"), item.value(QStringLiteral("messageId")));
@@ -704,6 +705,14 @@ bool MailStore::setOutboxState(const QString &id, const QString &state, const QS
         return false;
     }
     return true;
+}
+
+qint64 MailStore::outboxSendAt(const QString &id) const
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("SELECT send_at FROM outbox WHERE id=:id"));
+    query.bindValue(QStringLiteral(":id"), id);
+    return query.exec() && query.next() ? query.value(0).toLongLong() : 0;
 }
 
 bool MailStore::cancelQueuedOutbox(const QString &id)
@@ -1124,6 +1133,14 @@ bool MailStore::initializeSchema(QString *error)
                 "kind TEXT NOT NULL, value INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)"))
             || !schema.exec(QStringLiteral("PRAGMA user_version=9"))) {
             assignError(error, QStringLiteral("Cannot migrate pending actions"), schema.lastError());
+            return false;
+        }
+    }
+    if (version < 10) {
+        QSqlQuery schema(m_database);
+        if (!schema.exec(QStringLiteral("ALTER TABLE outbox ADD COLUMN send_at INTEGER NOT NULL DEFAULT 0"))
+            || !schema.exec(QStringLiteral("PRAGMA user_version=10"))) {
+            assignError(error, QStringLiteral("Cannot migrate outbox schedule"), schema.lastError());
             return false;
         }
     }

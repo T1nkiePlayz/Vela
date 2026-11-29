@@ -1830,6 +1830,40 @@ private slots:
         QSettings().remove(QStringLiteral("send/undoSeconds"));
     }
 
+    void sendLaterWaitsForScheduledTimeAndIncludesCcBcc()
+    {
+        QSettings().setValue(QStringLiteral("send/undoSeconds"), 0);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        AccountManager manager(&store, &vault);
+        const QString accountId = manager.addAccount(QStringLiteral("purelymail"),
+                                                     QStringLiteral("owner@example.test"), QString{});
+        QVERIFY(manager.savePurelyMailPassword(accountId, QStringLiteral("pw")));
+        MockSmtpServer smtp;
+        PurelyMailSyncEndpoints endpoints;
+        endpoints.smtpUrl = smtp.url();
+        SyncManager sync(&store, &vault, {}, endpoints);
+        const qint64 when = QDateTime::currentMSecsSinceEpoch() + 2500;
+        const QString id = sync.sendMessage(
+            QVariantMap{{"accountId", accountId}, {"from", "owner@example.test"},
+                        {"to", "friend@example.test"}, {"cc", QStringList{"copy@example.test"}},
+                        {"bcc", QStringList{"hidden@example.test"}}, {"subject", "later"},
+                        {"body", "hi"}, {"sendAt", when}},
+            &error);
+        QVERIFY2(!id.isEmpty(), qPrintable(error));
+        QCOMPARE(store.outboxSendAt(id), when);
+        QTest::qWait(1200);
+        QVERIFY(smtp.commands().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!smtp.commands().isEmpty(), 6'000);
+        QTRY_VERIFY_WITH_TIMEOUT(smtp.commands().join('\n').contains("hidden@example.test"), 3'000);
+        QVERIFY(smtp.commands().join('\n').contains("copy@example.test"));
+        QSettings().remove(QStringLiteral("send/undoSeconds"));
+    }
+
     void contactSuggestionsRankByFrequencyAndEscapeWildcards()
     {
         QTemporaryDir directory;

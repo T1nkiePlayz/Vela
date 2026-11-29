@@ -78,6 +78,7 @@ private:
         SyncCancellationToken cancellation;
     };
 
+    void scheduleSend(const QString &id, qint64 delayMs);
     void completeAccountSync(const MailAccount &account, const MailSyncBatch &batch);
     void completeBodyFetch(const QString &messageId,
                            const MailAccount &account,
