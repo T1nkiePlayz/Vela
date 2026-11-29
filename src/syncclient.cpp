@@ -356,7 +356,9 @@ QVariantMap gmailMessage(const MailAccount &account, const QString &remoteId,
         {QStringLiteral("messageFolder"), QStringLiteral("inbox")},
         {QStringLiteral("avatarColor"), QStringLiteral("#8b79e8")},
         {QStringLiteral("unread"), labelIds.contains(QStringLiteral("UNREAD"))},
-        {QStringLiteral("starred"), labelIds.contains(QStringLiteral("STARRED"))}
+        {QStringLiteral("starred"), labelIds.contains(QStringLiteral("STARRED"))},
+        {QStringLiteral("listUnsubscribe"), headerValue(payload, QStringLiteral("List-Unsubscribe"))},
+        {QStringLiteral("listUnsubscribePost"), headerValue(payload, QStringLiteral("List-Unsubscribe-Post"))}
     };
 }
 
@@ -481,7 +483,9 @@ QVariantMap imapMessage(const MailAccount &account, const QByteArray &response,
         {QStringLiteral("messageFolder"), QStringLiteral("inbox")},
         {QStringLiteral("avatarColor"), QStringLiteral("#8bb7a5")},
         {QStringLiteral("unread"), !flags.contains(QStringLiteral("\\SEEN"))},
-        {QStringLiteral("starred"), flags.contains(QStringLiteral("\\FLAGGED"))}
+        {QStringLiteral("starred"), flags.contains(QStringLiteral("\\FLAGGED"))},
+        {QStringLiteral("listUnsubscribe"), headers.value(QStringLiteral("list-unsubscribe"))},
+        {QStringLiteral("listUnsubscribePost"), headers.value(QStringLiteral("list-unsubscribe-post"))}
     };
 }
 
@@ -510,7 +514,8 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
                                     const MailSyncState &state,
                                     const QString &cachedAccessToken,
                                     const QDateTime &cachedAccessTokenExpiresAt,
-                                    SyncCancellationToken cancellation) const
+                                    SyncCancellationToken cancellation,
+                                    bool wantContacts) const
 {
     MailSyncBatch batch;
     batch.state = state;
@@ -651,6 +656,7 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
             remoteIds.append(id);
         }
     };
+    QSet<QString> archiveCandidates;
     QString nextPageToken;
     if (!pendingIds.isEmpty()) {
         for (const QString &id : std::as_const(pendingIds)) {
@@ -678,6 +684,8 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
         query.addQueryItem(QStringLiteral("maxResults"), QStringLiteral("50"));
         query.addQueryItem(QStringLiteral("historyTypes"), QStringLiteral("messageAdded"));
         query.addQueryItem(QStringLiteral("historyTypes"), QStringLiteral("labelAdded"));
+        query.addQueryItem(QStringLiteral("historyTypes"), QStringLiteral("labelRemoved"));
+        query.addQueryItem(QStringLiteral("historyTypes"), QStringLiteral("messageDeleted"));
         if (!cursorPageToken.isEmpty()) {
             query.addQueryItem(QStringLiteral("pageToken"), cursorPageToken);
         }
@@ -720,6 +728,23 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
                                            .toObject().value(QStringLiteral("id")).toString();
                     addRemoteId(id);
                 }
+                for (const QJsonValue &item : record.value(QStringLiteral("messagesDeleted")).toArray()) {
+                    const QString id = item.toObject().value(QStringLiteral("message"))
+                                           .toObject().value(QStringLiteral("id")).toString();
+                    if (!id.isEmpty()) {
+                        batch.removedRemoteIds.append(id);
+                    }
+                }
+                for (const QJsonValue &item : record.value(QStringLiteral("labelsRemoved")).toArray()) {
+                    const QString id = item.toObject().value(QStringLiteral("message"))
+                                           .toObject().value(QStringLiteral("id")).toString();
+                    for (const QJsonValue &label : item.toObject().value(QStringLiteral("labelIds")).toArray()) {
+                        if (label.toString() == QLatin1String("INBOX") && !id.isEmpty()) {
+                            archiveCandidates.insert(id);
+                            addRemoteId(id);
+                        }
+                    }
+                }
                 for (const QJsonValue &item : labeled) {
                     const QJsonObject message = item.toObject().value(QStringLiteral("message")).toObject();
                     const QJsonArray labels = item.toObject().value(QStringLiteral("labelIds")).toArray();
@@ -751,6 +776,8 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
         query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("To"));
         query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("Subject"));
         query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("Date"));
+        query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("List-Unsubscribe"));
+        query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("List-Unsubscribe-Post"));
         long messageStatus = 0;
         const QJsonObject message = getJson(
             apiUrl(m_endpoints.apiBaseUrl,
@@ -770,8 +797,16 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
         for (const QJsonValue &label : labels) {
             labelIds.append(label.toString());
         }
-        if (labelIds.contains(QStringLiteral("INBOX"))) {
+        if (labelIds.contains(QStringLiteral("TRASH"))) {
+            QVariantMap trashed = gmailMessage(account, remoteId, message);
+            trashed.insert(QStringLiteral("messageFolder"), QStringLiteral("trash"));
+            batch.messages.append(trashed);
+        } else if (labelIds.contains(QStringLiteral("INBOX"))) {
             batch.messages.append(gmailMessage(account, remoteId, message));
+        } else if (archiveCandidates.contains(remoteId) && !labelIds.contains(QStringLiteral("SENT"))) {
+            QVariantMap archived = gmailMessage(account, remoteId, message);
+            archived.insert(QStringLiteral("messageFolder"), QStringLiteral("archive"));
+            batch.messages.append(archived);
         } else if (labelIds.contains(QStringLiteral("SENT"))) {
             // Sent mail is listed by recipient, read, and filed under Sent.
             QVariantMap sent = gmailMessage(account, remoteId, message);
@@ -810,6 +845,52 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
         batch.state.cursor = nextCursorHistoryId;
     } else {
         batch.state.cursor = cursorHistoryId;
+    }
+    // Loopback (test) mail endpoints never reach the real People API.
+    const auto isLoopbackHost = [](const QUrl &url) {
+        return url.host() == QLatin1String("127.0.0.1") || url.host() == QLatin1String("localhost")
+            || url.host() == QLatin1String("::1");
+    };
+    if (wantContacts && isLoopbackHost(m_endpoints.apiBaseUrl) == isLoopbackHost(m_endpoints.peopleBaseUrl)) {
+        // Google contacts (People API). Failures never fail the mail sync.
+        QString pageToken;
+        QList<QVariantMap> contacts;
+        bool ok = true;
+        for (int page = 0; page < 5 && ok; ++page) {
+            QUrlQuery query;
+            query.addQueryItem(QStringLiteral("personFields"), QStringLiteral("names,emailAddresses"));
+            query.addQueryItem(QStringLiteral("pageSize"), QStringLiteral("1000"));
+            if (!pageToken.isEmpty()) {
+                query.addQueryItem(QStringLiteral("pageToken"), pageToken);
+            }
+            const QString mailError = batch.error;
+            const QJsonObject people = getJson(apiUrl(m_endpoints.peopleBaseUrl,
+                                                      QStringLiteral("/people/me/connections"), query));
+            ok = batch.error.isEmpty();
+            batch.error = mailError;
+            if (!ok) {
+                break;
+            }
+            for (const QJsonValue &person : people.value(QStringLiteral("connections")).toArray()) {
+                const QJsonObject object = person.toObject();
+                const QString name = object.value(QStringLiteral("names")).toArray().first().toObject()
+                                         .value(QStringLiteral("displayName")).toString();
+                for (const QJsonValue &email : object.value(QStringLiteral("emailAddresses")).toArray()) {
+                    const QString address = email.toObject().value(QStringLiteral("value")).toString().trimmed();
+                    if (address.contains(u'@') && address.size() < 255) {
+                        contacts.append({{QStringLiteral("address"), address}, {QStringLiteral("name"), name}});
+                    }
+                }
+            }
+            pageToken = people.value(QStringLiteral("nextPageToken")).toString();
+            if (pageToken.isEmpty()) {
+                break;
+            }
+        }
+        if (ok) {
+            batch.contacts = contacts;
+            batch.contactsFetched = true;
+        }
     }
     curl_easy_cleanup(curl);
     batch.succeeded = true;
@@ -1164,7 +1245,7 @@ QByteArray fetchCommand(quint64 startUid, quint64 endUid)
 {
     return QByteArrayLiteral("UID FETCH ") + QByteArray::number(startUid) + ':'
         + QByteArray::number(endUid)
-        + QByteArrayLiteral(" (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]"
+        + QByteArrayLiteral(" (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]"
                             " BODY.PEEK[TEXT]<0.512>)");
 }
 
@@ -1200,6 +1281,9 @@ MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
     if (speculate) {
         extra.append(fetchCommand(specStart, specEnd));
     }
+    // Every UID still in the inbox, so server-side deletions can be mirrored locally.
+    extra.append(QByteArrayLiteral("UID SEARCH ALL"));
+    const qsizetype searchIndex = extra.size();
     const QList<ImapConnection::Reply> first = imap.login(account.email, password, extra);
     auto fail = [&](const QString &message) {
         batch.error = message;
@@ -1242,6 +1326,20 @@ MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
 
     quint64 lastUid = savedUid;
     const bool trusted = speculate && state.uidValidity == uidValidity;
+    if (trusted && first.size() > searchIndex && first.at(searchIndex).ok) {
+        static const QRegularExpression numberExpression(QStringLiteral("\\d+"));
+        for (const QByteArray &line : first.at(searchIndex).untagged) {
+            const QString text = QString::fromLatin1(line);
+            if (!text.startsWith(QLatin1String("* SEARCH"), Qt::CaseInsensitive)) {
+                continue;
+            }
+            auto numbers = numberExpression.globalMatch(text);
+            while (numbers.hasNext()) {
+                batch.serverUids.insert(numbers.next().captured());
+            }
+        }
+        batch.hasServerUids = true;
+    }
     if (!trusted) {
         lastUid = uidNext > static_cast<quint64>(kMaximumMessagesPerSync + 1)
             ? uidNext - static_cast<quint64>(kMaximumMessagesPerSync + 1)

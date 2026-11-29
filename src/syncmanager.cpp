@@ -835,11 +835,18 @@ void SyncManager::syncNow()
                                 batch.error = QStringLiteral(
                                     "Sync cancelled because the account is being removed.");
                             } else {
+                                QSettings contactSettings;
+                                const bool wantContacts =
+                                    contactSettings.value(QStringLiteral("contacts/google"), true).toBool()
+                                    && QDateTime::currentMSecsSinceEpoch()
+                                           - contactSettings.value(
+                                                 QStringLiteral("contacts/last/") + account.id, 0).toLongLong()
+                                        > 24LL * 3600 * 1000;
                                 batch = GmailSyncClient(gmailEndpoints).sync(
                                     account, secret, state,
                                     cacheMatches ? cachedToken.value : QString{},
                                     cacheMatches ? cachedToken.expiresAt : QDateTime{},
-                                    cancellation);
+                                    cancellation, wantContacts);
                             }
                         }
                     } else {
@@ -954,6 +961,20 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
                                       : error));
     } else {
         m_syncedMessages += batch.messages.size();
+        int removedCount = 0;
+        if (!batch.removedRemoteIds.isEmpty()) {
+            removedCount += m_store->removeRemoteMessages(account.id, batch.removedRemoteIds);
+        }
+        if (batch.hasServerUids) {
+            removedCount += m_store->pruneInboxMissing(account.id, batch.serverUids);
+        }
+        if (batch.contactsFetched && m_store->saveContacts(batch.contacts)) {
+            QSettings().setValue(QStringLiteral("contacts/last/") + account.id,
+                                 qint64(QDateTime::currentMSecsSinceEpoch()));
+        }
+        if (removedCount > 0) {
+            emit messagesUpdated();
+        }
         for (const RuleAction &a : ruleActions) {
             m_store->enqueueAction(account.id, a.remoteId, a.kind, a.value);
         }

@@ -448,6 +448,8 @@ private:
                        + ")\r\n";
             }
             socket->write(out + tag + " OK fetch completed\r\n");
+        } else if (command == "UID" && arguments.toUpper().startsWith("SEARCH")) {
+            socket->write("* SEARCH 100 101 104 106\r\n" + tag + " OK search completed\r\n");
         } else if (command == "IDLE") {
             m_idleSocket = socket;
             m_idleTag = tag;
@@ -726,6 +728,56 @@ private slots:
         QCOMPARE(model.rowCount(), 0);
         model.setFolder(QStringLiteral("inbox"));
         QCOMPARE(model.rowCount(), before);
+    }
+
+    void removalContactsAndUnsubscribeStorage()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        MailAccount account;
+        account.id = QStringLiteral("acct");
+        account.email = QStringLiteral("me@example.test");
+        account.provider = MailProvider::PurelyMail;
+        account.enabled = true;
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        auto make = [](const QString &remote, const QString &folder) {
+            return QVariantMap{{QStringLiteral("messageId"), QStringLiteral("m:") + remote},
+                               {QStringLiteral("accountId"), QStringLiteral("acct")},
+                               {QStringLiteral("remoteId"), remote},
+                               {QStringLiteral("sender"), QStringLiteral("S")},
+                               {QStringLiteral("address"), QStringLiteral("s@example.test")},
+                               {QStringLiteral("subject"), QStringLiteral("x")},
+                               {QStringLiteral("initials"), QStringLiteral("S")},
+                               {QStringLiteral("preview"), QStringLiteral("-")}, {QStringLiteral("body"), QStringLiteral("-")},
+                               {QStringLiteral("fullBody"), QStringLiteral("-")}, {QStringLiteral("time"), QStringLiteral("-")},
+                               {QStringLiteral("receivedAt"), QStringLiteral("-")}, {QStringLiteral("avatarColor"), QStringLiteral("#fff")},
+                               {QStringLiteral("messageFolder"), folder},
+                               {QStringLiteral("listUnsubscribe"),
+                                QStringLiteral("<https://u.example.test/x>, <mailto:u@example.test>")},
+                               {QStringLiteral("listUnsubscribePost"), QStringLiteral("List-Unsubscribe=One-Click")}};
+        };
+        QVERIFY2(store.applySyncBatch(QStringLiteral("acct"),
+                     {make(QStringLiteral("1"), QStringLiteral("inbox")), make(QStringLiteral("2"), QStringLiteral("inbox")),
+                      make(QStringLiteral("3"), QStringLiteral("archive"))}, {}, &error), qPrintable(error));
+        QCOMPARE(store.unsubscribeFor(QStringLiteral("m:1")).value(QStringLiteral("post")).toString(),
+                 QStringLiteral("List-Unsubscribe=One-Click"));
+        MailModel model(&store);
+        const QVariantMap info = model.unsubscribeInfo(QStringLiteral("m:1"));
+        QCOMPARE(info.value(QStringLiteral("https")).toString(), QStringLiteral("https://u.example.test/x"));
+        QVERIFY(info.value(QStringLiteral("oneClick")).toBool());
+        // Server only still has UID 1: inbox message 2 goes; archived 3 stays.
+        QCOMPARE(store.pruneInboxMissing(QStringLiteral("acct"), {QStringLiteral("1")}), 1);
+        QVERIFY(store.hasMessage(QStringLiteral("m:1")));
+        QVERIFY(!store.hasMessage(QStringLiteral("m:2")));
+        QVERIFY(store.hasMessage(QStringLiteral("m:3")));
+        QCOMPARE(store.removeRemoteMessages(QStringLiteral("acct"), {QStringLiteral("3")}), 1);
+        QVERIFY(store.saveContacts({{{QStringLiteral("address"), QStringLiteral("Zed@Example.test")},
+                                     {QStringLiteral("name"), QStringLiteral("Zed Person")}}}));
+        QCOMPARE(store.suggestContacts(QStringLiteral("zed")).value(0).toMap().value(QStringLiteral("name")).toString(),
+                 QStringLiteral("Zed Person"));
     }
 
     void startsWithInboxMessages()

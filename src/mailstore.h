@@ -5,6 +5,7 @@
 #include <QList>
 #include <QSqlDatabase>
 #include <QHash>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
@@ -33,6 +34,12 @@ public:
     // Snooze: local-only "hide until" times (epoch ms); until <= 0 clears.
     QHash<QString, qint64> loadSnoozes() const;
     bool setSnooze(const QString &messageId, qint64 untilMs);
+    // List-Unsubscribe header (value, post) saved at sync time.
+    QVariantMap unsubscribeFor(const QString &messageId) const;
+    // Mirror server-side deletions; return rows removed.
+    int removeRemoteMessages(const QString &accountId, const QStringList &remoteIds);
+    int pruneInboxMissing(const QString &accountId, const QSet<QString> &serverIds);
+    bool saveContacts(const QList<QVariantMap> &contacts);
     bool deleteLocalMessage(const QString &messageId);
     bool saveMessages(const QList<QVariantMap> &messages, QString *error = nullptr);
     bool saveMessage(const QVariantMap &message, int sortOrder, QString *error = nullptr);

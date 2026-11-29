@@ -1,3 +1,4 @@
+#include <QRegularExpression>
 #include <QTimer>
 #include <QUuid>
 #include <QJsonDocument>
@@ -647,6 +648,36 @@ bool MailModel::isSnoozed(const Message &message) const
 {
     const auto it = m_snoozes.constFind(message.id);
     return it != m_snoozes.constEnd() && it.value() > QDateTime::currentMSecsSinceEpoch();
+}
+
+QVariantMap MailModel::unsubscribeInfo(const QString &id) const
+{
+    QVariantMap out{{QStringLiteral("available"), false}};
+    if (!m_store) {
+        return out;
+    }
+    const QVariantMap saved = m_store->unsubscribeFor(id);
+    const QString value = saved.value(QStringLiteral("value")).toString();
+    QString https;
+    QString mailto;
+    static const QRegularExpression entry(QStringLiteral("<([^>]+)>"));
+    auto matches = entry.globalMatch(value);
+    while (matches.hasNext()) {
+        const QString url = matches.next().captured(1).trimmed();
+        if (https.isEmpty() && url.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)) {
+            https = url;
+        } else if (mailto.isEmpty() && url.startsWith(QLatin1String("mailto:"), Qt::CaseInsensitive)) {
+            mailto = url;
+        }
+    }
+    out.insert(QStringLiteral("https"), https);
+    out.insert(QStringLiteral("mailto"), mailto);
+    out.insert(QStringLiteral("oneClick"),
+               !https.isEmpty()
+                   && saved.value(QStringLiteral("post")).toString().contains(
+                       QLatin1String("One-Click"), Qt::CaseInsensitive));
+    out.insert(QStringLiteral("available"), !https.isEmpty() || !mailto.isEmpty());
+    return out;
 }
 
 void MailModel::snooze(const QString &id, double untilMs)

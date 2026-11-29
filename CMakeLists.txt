@@ -47,6 +47,8 @@ qt_add_executable(vela
     src/rulebook.h
     src/composeformatter.cpp
     src/composeformatter.h
+    src/unsubscriber.cpp
+    src/unsubscriber.h
     src/synccontroller.h
 )
 

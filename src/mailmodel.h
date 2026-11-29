@@ -61,6 +61,8 @@ public:
     Q_INVOKABLE void toggleStar(const QString &id);
     Q_INVOKABLE void toggleRead(const QString &id);
     Q_INVOKABLE void archive(const QString &id);
+    // {available, https, mailto, oneClick} parsed from the List-Unsubscribe header.
+    Q_INVOKABLE QVariantMap unsubscribeInfo(const QString &id) const;
     // Hides an inbox message until untilMs (epoch ms); 0 un-snoozes. Local only.
     Q_INVOKABLE void snooze(const QString &id, double untilMs);
     Q_INVOKABLE void moveToTrash(const QString &id);

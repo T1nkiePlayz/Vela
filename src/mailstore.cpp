@@ -137,7 +137,24 @@ QVariantList MailStore::suggestContacts(const QString &text, int limit) const
     if (!query.exec()) {
         return out;
     }
-    while (query.next()) {
+    QSet<QString> seen;
+    QSqlQuery people(m_database);
+    people.prepare(QStringLiteral(
+        "SELECT address, name FROM contacts WHERE address LIKE :p ESCAPE '\\' OR name LIKE :p ESCAPE '\\' "
+        "ORDER BY name LIMIT :l"));
+    people.bindValue(QStringLiteral(":p"), QLatin1Char('%') + escaped + QLatin1Char('%'));
+    people.bindValue(QStringLiteral(":l"), limit);
+    if (people.exec()) {
+        while (people.next() && out.size() < limit) {
+            seen.insert(people.value(0).toString().toLower());
+            out.append(QVariantMap{{QStringLiteral("address"), people.value(0).toString()},
+                                   {QStringLiteral("name"), people.value(1).toString()}});
+        }
+    }
+    while (query.next() && out.size() < limit) {
+        if (seen.contains(query.value(0).toString().toLower())) {
+            continue;
+        }
         out.append(QVariantMap{{QStringLiteral("address"), query.value(0).toString()},
                                {QStringLiteral("name"), query.value(1).toString()}});
     }
@@ -220,6 +237,70 @@ bool MailStore::setSnooze(const QString &messageId, qint64 untilMs)
     }
     query.bindValue(QStringLiteral(":id"), messageId);
     return query.exec();
+}
+
+QVariantMap MailStore::unsubscribeFor(const QString &messageId) const
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("SELECT value, post FROM list_unsub WHERE message_id=:id"));
+    query.bindValue(QStringLiteral(":id"), messageId);
+    if (!query.exec() || !query.next()) {
+        return {};
+    }
+    return {{QStringLiteral("value"), query.value(0).toString()},
+            {QStringLiteral("post"), query.value(1).toString()}};
+}
+
+int MailStore::removeRemoteMessages(const QString &accountId, const QStringList &remoteIds)
+{
+    int removed = 0;
+    for (const QString &remoteId : remoteIds) {
+        QSqlQuery query(m_database);
+        query.prepare(QStringLiteral("DELETE FROM messages WHERE account_id=:a AND remote_id=:r AND remote_id<>''"));
+        query.bindValue(QStringLiteral(":a"), accountId);
+        query.bindValue(QStringLiteral(":r"), remoteId);
+        if (query.exec()) {
+            removed += query.numRowsAffected();
+        }
+    }
+    QSqlQuery cleanup(m_database);
+    cleanup.exec(QStringLiteral("DELETE FROM list_unsub WHERE message_id NOT IN (SELECT id FROM messages)"));
+    return removed;
+}
+
+int MailStore::pruneInboxMissing(const QString &accountId, const QSet<QString> &serverIds)
+{
+    QSqlQuery select(m_database);
+    select.prepare(QStringLiteral(
+        "SELECT remote_id FROM messages WHERE account_id=:a AND folder='inbox' AND remote_id<>''"));
+    select.bindValue(QStringLiteral(":a"), accountId);
+    QStringList gone;
+    if (select.exec()) {
+        while (select.next()) {
+            if (!serverIds.contains(select.value(0).toString())) {
+                gone << select.value(0).toString();
+            }
+        }
+    }
+    return removeRemoteMessages(accountId, gone);
+}
+
+bool MailStore::saveContacts(const QList<QVariantMap> &contacts)
+{
+    if (!m_database.transaction()) {
+        return false;
+    }
+    for (const QVariantMap &contact : contacts) {
+        QSqlQuery query(m_database);
+        query.prepare(QStringLiteral("INSERT OR REPLACE INTO contacts (address, name) VALUES (:a, :n)"));
+        query.bindValue(QStringLiteral(":a"), contact.value(QStringLiteral("address")));
+        query.bindValue(QStringLiteral(":n"), contact.value(QStringLiteral("name")));
+        if (!query.exec()) {
+            m_database.rollback();
+            return false;
+        }
+    }
+    return m_database.commit();
 }
 
 bool MailStore::deleteLocalMessage(const QString &messageId)
@@ -924,7 +1005,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 11) {
+    if (version > 12) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -1195,6 +1276,19 @@ bool MailStore::initializeSchema(QString *error)
             return false;
         }
     }
+    if (version < 12) {
+        QSqlQuery schema(m_database);
+        if (!schema.exec(QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS contacts (address TEXT PRIMARY KEY COLLATE NOCASE, "
+                "name TEXT NOT NULL DEFAULT '')"))
+            || !schema.exec(QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS list_unsub (message_id TEXT PRIMARY KEY, "
+                "value TEXT NOT NULL, post TEXT NOT NULL DEFAULT '')"))
+            || !schema.exec(QStringLiteral("PRAGMA user_version=12"))) {
+            assignError(error, QStringLiteral("Cannot migrate contacts"), schema.lastError());
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1219,6 +1313,16 @@ bool MailStore::insertOrUpdateMessage(const QVariantMap &message, int sortOrder,
     if (!query.exec()) {
         assignError(error, QStringLiteral("Cannot save cached message"), query.lastError());
         return false;
+    }
+    const QString unsubscribe = message.value(QStringLiteral("listUnsubscribe")).toString().left(2000);
+    if (!unsubscribe.isEmpty()) {
+        QSqlQuery save(m_database);
+        save.prepare(QStringLiteral(
+            "INSERT OR REPLACE INTO list_unsub (message_id, value, post) VALUES (:id, :v, :p)"));
+        save.bindValue(QStringLiteral(":id"), message.value(QStringLiteral("messageId")));
+        save.bindValue(QStringLiteral(":v"), unsubscribe);
+        save.bindValue(QStringLiteral(":p"), message.value(QStringLiteral("listUnsubscribePost")).toString().left(200));
+        save.exec();
     }
     return true;
 }

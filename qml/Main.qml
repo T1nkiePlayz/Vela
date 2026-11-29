@@ -790,6 +790,33 @@ ApplicationWindow {
 
                                 ToolButton {
                                     visible: Boolean(selected.messageId) && selected.messageFolder === "inbox"
+                                        && mailbox.unsubscribeInfo(selected.messageId).available === true
+                                    text: "⊖"
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "Unsubscribe and mute sender"
+                                    palette.buttonText: muted
+                                    onClicked: {
+                                        var u = mailbox.unsubscribeInfo(selected.messageId)
+                                        if (u.oneClick) {
+                                            unsubscriber.oneClick(u.https)
+                                        } else {
+                                            Qt.openUrlExternally(u.https || u.mailto)
+                                        }
+                                        muteSender()
+                                    }
+                                }
+
+                                ToolButton {
+                                    visible: Boolean(selected.messageId) && selected.messageFolder === "inbox"
+                                    text: "🔕"
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "Mute sender (auto-archive future mail)"
+                                    palette.buttonText: muted
+                                    onClicked: muteSender()
+                                }
+
+                                ToolButton {
+                                    visible: Boolean(selected.messageId) && selected.messageFolder === "inbox"
                                     text: "☾"
                                     ToolTip.visible: hovered
                                     ToolTip.text: "Snooze"
@@ -1132,6 +1159,18 @@ ApplicationWindow {
                 }
             }
         }
+    }
+
+    function muteSender() {
+        if (!selected.address) return
+        ruleBook.add("Muted: " + selected.address, "from", selected.address, "archive")
+        mailbox.archive(selected.messageId)
+        ToolTip.show("Muted " + selected.address + " — future mail is archived", 4000)
+    }
+
+    Connections {
+        target: unsubscriber
+        function onFinished(ok, message) { ToolTip.show(message, 4000) }
     }
 
     property bool composeBusy: false

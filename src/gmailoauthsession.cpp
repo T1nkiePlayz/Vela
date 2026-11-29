@@ -45,6 +45,7 @@ GmailOAuthSession::GmailOAuthSession(CredentialVault *credentialVault,
     m_flow->setPkceMethod(QOAuth2AuthorizationCodeFlow::PkceMethod::S256);
     m_flow->setRequestedScopeTokens({
         QByteArrayLiteral("https://www.googleapis.com/auth/gmail.modify"),
+        QByteArrayLiteral("https://www.googleapis.com/auth/contacts.readonly"),
         QByteArrayLiteral("openid"),
         QByteArrayLiteral("email")
     });

@@ -21,6 +21,11 @@ struct MailSyncBatch {
     QString accessToken;
     QDateTime accessTokenExpiresAt;
     bool succeeded = false;
+    QStringList removedRemoteIds;   // deleted on the server (Gmail history)
+    QSet<QString> serverUids;       // every UID currently in the IMAP inbox
+    bool hasServerUids = false;
+    QList<QVariantMap> contacts;    // {address, name} from Google People
+    bool contactsFetched = false;
 };
 
 struct MailFullBodyResult {
@@ -64,6 +69,7 @@ struct MailSendResult {
 struct GmailSyncEndpoints {
     QUrl tokenUrl{QStringLiteral("https://oauth2.googleapis.com/token")};
     QUrl apiBaseUrl{QStringLiteral("https://gmail.googleapis.com/gmail/v1")};
+    QUrl peopleBaseUrl{QStringLiteral("https://people.googleapis.com/v1")};
 };
 
 struct PurelyMailSyncEndpoints {
@@ -81,7 +87,8 @@ public:
                        const MailSyncState &state,
                        const QString &cachedAccessToken = {},
                        const QDateTime &cachedAccessTokenExpiresAt = {},
-                       SyncCancellationToken cancellation = {}) const;
+                       SyncCancellationToken cancellation = {},
+                       bool wantContacts = false) const;
     MailFullBodyResult fetchPlainTextBody(const MailAccount &account,
                                           const QString &refreshToken,
                                           const QString &remoteId,
