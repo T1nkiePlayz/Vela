@@ -1,5 +1,7 @@
 #include "trayicon.h"
 
+#include <malloc.h>
+
 #include <QAction>
 #include <QFont>
 #include <QMenu>
@@ -12,24 +14,50 @@ TrayIcon::TrayIcon(QObject *parent)
     : QObject(parent)
     , m_closeToTray(QSettings().value(QStringLiteral("ui/closeToTray"), false).toBool())
 {
-    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+    // A panel with a StatusNotifier host may start after us (login race) or be restarted.
+    m_retry.setInterval(15000);
+    connect(&m_retry, &QTimer::timeout, this, &TrayIcon::ensureTray);
+    ensureTray();
+    m_retry.start();
+}
+
+void TrayIcon::ensureTray()
+{
+    const bool hostPresent = QSystemTrayIcon::isSystemTrayAvailable();
+    if (m_tray && m_tray->isVisible() && hostPresent) {
         return;
     }
-    m_tray = new QSystemTrayIcon(QIcon(render(0)), this);
-    m_tray->setToolTip(QStringLiteral("Vela"));
-    m_menu = new QMenu;
-    connect(m_menu->addAction(tr("Open Vela")), &QAction::triggered, this, &TrayIcon::showRequested);
-    connect(m_menu->addAction(tr("Check for new mail")), &QAction::triggered, this, &TrayIcon::syncRequested);
-    m_menu->addSeparator();
-    connect(m_menu->addAction(tr("Quit")), &QAction::triggered, this, &TrayIcon::quitRequested);
-    m_tray->setContextMenu(m_menu);
-    connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
-        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick
-            || reason == QSystemTrayIcon::MiddleClick) {
-            emit showRequested();
+    const bool was = available();
+    if (!hostPresent) {
+        if (m_tray) {
+            m_tray->hide();
         }
-    });
-    m_tray->show();
+    } else {
+        if (!m_tray) {
+            m_tray = new QSystemTrayIcon(QIcon(render(m_unread)), this);
+            m_tray->setToolTip(QStringLiteral("Vela"));
+            m_menu = new QMenu;
+            connect(m_menu->addAction(tr("Open Vela")), &QAction::triggered, this, &TrayIcon::showRequested);
+            connect(m_menu->addAction(tr("Check for new mail")), &QAction::triggered, this, &TrayIcon::syncRequested);
+            m_menu->addSeparator();
+            connect(m_menu->addAction(tr("Quit window (keep syncing)")), &QAction::triggered, this,
+                    &TrayIcon::quitRequested);
+            connect(m_menu->addAction(tr("Quit and stop background sync")), &QAction::triggered, this,
+                    &TrayIcon::quitAllRequested);
+            m_tray->setContextMenu(m_menu);
+            connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+                if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick
+                    || reason == QSystemTrayIcon::MiddleClick) {
+                    emit showRequested();
+                }
+            });
+        }
+        m_tray->show();
+        m_tray->setIcon(QIcon(render(m_unread)));
+    }
+    if (was != available()) {
+        emit availableChanged();
+    }
 }
 
 TrayIcon::~TrayIcon()
@@ -39,7 +67,12 @@ TrayIcon::~TrayIcon()
 
 bool TrayIcon::available() const
 {
-    return m_tray != nullptr && m_tray->isVisible();
+    return m_tray != nullptr && m_tray->isVisible() && QSystemTrayIcon::isSystemTrayAvailable();
+}
+
+void TrayIcon::trimMemory()
+{
+    malloc_trim(0);
 }
 
 void TrayIcon::setCloseToTray(bool enabled)
@@ -54,6 +87,7 @@ void TrayIcon::setCloseToTray(bool enabled)
 
 void TrayIcon::setUnread(int count)
 {
+    m_unread = count;
     if (!m_tray) {
         return;
     }

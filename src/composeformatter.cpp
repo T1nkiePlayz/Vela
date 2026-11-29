@@ -1,6 +1,7 @@
 #include "composeformatter.h"
 
 #include <QQuickTextDocument>
+#include <QRegularExpression>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -100,6 +101,85 @@ QString ComposeFormatter::toHtml(const QTextDocument &document)
     return out;
 }
 
+void ComposeFormatter::fromHtml(QTextDocument *document, const QString &html)
+{
+    document->clear();
+    QTextCursor cursor(document);
+    static const QRegularExpression token(QStringLiteral(R"re(<(/?)([a-zA-Z]+)([^>]*)>|([^<]+))re"));
+    static const QRegularExpression hrefPattern(QStringLiteral(R"re(href="([^"]*)")re"));
+    const auto unescape = [](QString text) {
+        text.replace(QStringLiteral("&lt;"), QStringLiteral("<"));
+        text.replace(QStringLiteral("&gt;"), QStringLiteral(">"));
+        text.replace(QStringLiteral("&quot;"), QStringLiteral("\""));
+        text.replace(QStringLiteral("&#39;"), QStringLiteral("'"));
+        text.replace(QStringLiteral("&amp;"), QStringLiteral("&"));
+        return text;
+    };
+    bool bold = false;
+    bool italic = false;
+    bool underline = false;
+    QString href;
+    bool started = false;
+    QTextList *list = nullptr;
+    auto openBlock = [&](bool listItem, bool listStart) {
+        if (started) {
+            cursor.insertBlock(QTextBlockFormat(), QTextCharFormat());
+        }
+        started = true;
+        if (listItem) {
+            if (listStart || !list) {
+                QTextListFormat format;
+                format.setStyle(QTextListFormat::ListDisc);
+                list = cursor.createList(format);
+            } else {
+                list->add(cursor.block());
+            }
+        }
+    };
+    bool firstItem = false;
+    auto globalMatch = token.globalMatch(html);
+    while (globalMatch.hasNext()) {
+        const QRegularExpressionMatch match = globalMatch.next();
+        if (match.capturedStart(4) >= 0) {
+            const QString text = unescape(match.captured(4));
+            QTextCharFormat format;
+            format.setFontWeight(bold ? QFont::Bold : QFont::Normal);
+            format.setFontItalic(italic);
+            format.setFontUnderline(underline || !href.isEmpty());
+            if (!href.isEmpty()) {
+                format.setAnchor(true);
+                format.setAnchorHref(href);
+            }
+            if (!started) {
+                openBlock(false, false);
+            }
+            cursor.insertText(text, format);
+            continue;
+        }
+        const bool closing = !match.captured(1).isEmpty();
+        const QString tag = match.captured(2).toLower();
+        if (tag == QLatin1String("b")) {
+            bold = !closing;
+        } else if (tag == QLatin1String("i")) {
+            italic = !closing;
+        } else if (tag == QLatin1String("u")) {
+            underline = !closing;
+        } else if (tag == QLatin1String("a")) {
+            href = closing ? QString() : unescape(hrefPattern.match(match.captured(3)).captured(1));
+        } else if (tag == QLatin1String("ul")) {
+            list = nullptr;
+            firstItem = !closing;
+        } else if (tag == QLatin1String("div") && !closing) {
+            openBlock(false, false);
+        } else if (tag == QLatin1String("li") && !closing) {
+            openBlock(true, firstItem);
+            firstItem = false;
+        } else if (tag == QLatin1String("br") && cursor.block().length() > 1) {
+            cursor.insertText(QString(QChar::LineSeparator));
+        }
+    }
+}
+
 QString ComposeFormatter::toPlain(const QTextDocument &document)
 {
     QString text = document.toPlainText();
@@ -116,6 +196,13 @@ QString ComposeFormatter::html(QQuickTextDocument *document) const
 QString ComposeFormatter::plain(QQuickTextDocument *document) const
 {
     return document && document->textDocument() ? toPlain(*document->textDocument()) : QString();
+}
+
+void ComposeFormatter::setHtml(QQuickTextDocument *document, const QString &html) const
+{
+    if (document && document->textDocument()) {
+        fromHtml(document->textDocument(), html);
+    }
 }
 
 void ComposeFormatter::setPlain(QQuickTextDocument *document, const QString &text) const

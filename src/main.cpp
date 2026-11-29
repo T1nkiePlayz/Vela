@@ -59,6 +59,8 @@ int main(int argc, char *argv[])
                      &mailbox, &MailModel::reload);
     QObject::connect(&mailbox, &MailModel::actionQueued,
                      &syncManager, &DaemonLink::flushActions);
+    QObject::connect(&mailbox, &MailModel::draftDeleted,
+                     &syncManager, &DaemonLink::removeServerDraft);
     QObject::connect(&mailbox, &MailModel::fullBodyRequested,
                      &syncManager, &DaemonLink::fetchFullBody);
     QObject::connect(&syncManager, &DaemonLink::fullBodyFetched,
@@ -101,6 +103,10 @@ int main(int argc, char *argv[])
     tray.setUnread(mailbox.unreadForFolder(QStringLiteral("inbox")));
     QObject::connect(&tray, &TrayIcon::syncRequested, &syncManager, &DaemonLink::syncNow);
     QObject::connect(&tray, &TrayIcon::quitRequested, &app, &QCoreApplication::quit);
+    QObject::connect(&tray, &TrayIcon::quitAllRequested, &app, [&]() {
+        syncManager.quitDaemon();
+        QCoreApplication::quit();
+    });
     const auto raiseWindow = [&engine]() {
         for (QObject *root : engine.rootObjects()) {
             if (auto *window = qobject_cast<QWindow *>(root)) {

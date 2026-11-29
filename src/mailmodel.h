@@ -83,8 +83,11 @@ public:
     Q_INVOKABLE QString saveDraft(const QVariantMap &draft);
     Q_INVOKABLE QVariantMap loadDraft(const QString &id) const;
     Q_INVOKABLE void deleteDraft(const QString &id);
+    // Scheduled (future-dated, still queued) sends, persisted in the outbox across restarts.
+    Q_INVOKABLE QVariantList scheduledSends() const;
 
 signals:
+    void draftDeleted(const QString &draftId, const QString &accountId);
     void folderChanged();
     void searchTextChanged();
     void selectedMessageChanged();
@@ -117,9 +120,16 @@ private:
         bool fullBodyLoaded = false;
         bool bodyLoading = false;
         QString bodyError{};
+        QString storedThread{};
     };
 
     static QString threadKey(const Message &message);
+public:
+    Q_INVOKABLE void muteThread(const QString &id);
+    Q_INVOKABLE void unmuteThread(const QString &id);
+    Q_INVOKABLE bool isThreadMuted(const QString &id) const;
+    Q_INVOKABLE QVariantMap replyHeaders(const QString &id) const;
+private:
     QStringList threadInboxIds(const QString &id) const;
     bool matches(const Message &message) const;
     void rebuildVisibleRows();

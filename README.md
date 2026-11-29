@@ -38,11 +38,14 @@ against live accounts at scale.
   links and tracking pixels.
 - **Writing:** HTML compose editor, Cc/Bcc, reply and forward with quoting,
   contact autocomplete (Google Contacts plus past correspondents), undo send,
-  send later (durable scheduled outbox), and local drafts that autosave.
-- **Conversations:** messages with the same subject (ignoring Re:/Fwd:)
-  collapse into one list row with a count; the reading pane shows the whole
-  conversation, including your sent replies, and collapses quoted history.
-  Archive and trash act on the whole conversation.
+  send later (durable scheduled outbox, listed in the UI with cancel), and drafts that autosave, reopen with their formatting and mirror to a PurelyMail Drafts folder.
+- **Conversations:** threads follow Gmail thread ids or Message-ID /
+  In-Reply-To / References headers (falling back to the subject, ignoring
+  Re:/Fwd:) and collapse into one list row with a count; the reading pane
+  shows the whole conversation, including your sent replies, and collapses
+  quoted history. Archive and trash act on the whole conversation. Replies
+  carry In-Reply-To/References, and "Mute thread" archives a conversation and
+  any later replies.
 - **Triage:** snooze (hide until a time, local only), one-click or web
   unsubscribe, mute sender, and a rules engine (several conditions per rule,
   matched with all/any on from, subject, body preview or anything, using
@@ -63,25 +66,27 @@ but keeps cached messages.
   folder). Folder names come from IMAP LIST special-use attributes, then
   common names (Sent Items, Deleted Items, Spam...). Sent mail is also
   appended to Sent over IMAP. A changed UIDVALIDITY drops that folder's cached
-  copy and re-pulls it. Gmail does not pull Junk/Spam yet. Drafts are local
-  only and reopened drafts restore plain text.
+  copy and re-pulls it. Gmail Junk/Spam is pulled. Drafts are mirrored to the
+  server only for PurelyMail (pushed when the editor closes, removed on
+  send/discard); Gmail drafts and drafts made on other devices are not synced.
 - Rules match headers and preview only, are not retroactive and apply to new
   Inbox mail (max 8 conditions per rule).
-- Snooze and the scheduled-send list are not synced or shown across restarts
-  in the UI. Mute works per sender.
+- Snooze and mute-thread are local only. Scheduled sends need the daemon
+  running at send time.
 - Google Contacts needs a Gmail account re-authorized for the contacts scope
   and the People API enabled in your own Cloud project. `contacts/google` in
   QSettings turns it off; there is no UI toggle.
-- Conversations are grouped by subject, not by Message-ID/References headers.
-- The tray needs a StatusNotifier host (KDE, or a GNOME extension) and
-  close-to-tray keeps the UI process resident; the daemon syncs regardless.
+- Messages cached before threading headers were stored keep subject grouping.
+- The tray needs a StatusNotifier host (KDE, or a GNOME AppIndicator
+  extension); without one close-to-tray is disabled. Closing to tray trims
+  memory but keeps the UI process resident; the daemon syncs regardless.
   No cache purge controls or packaging. The local SQLite cache is not encrypted.
 
 ## Background sync process
 
 Sync runs in `veladaemon`, a small headless process the app starts on demand.
-It keeps syncing after the window closes; the tray menu's Quit stops the UI
-only, so stop the daemon with `pkill veladaemon`.
+It keeps syncing after the window closes. The tray menu offers "Quit window
+(keep syncing)" and "Quit and stop background sync".
 
 ## Screenshots
 

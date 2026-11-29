@@ -607,9 +607,25 @@ QVariantMap MailModel::loadDraft(const QString &id) const
             {QStringLiteral("html"), extra.value(QStringLiteral("draftHtml")).toString()}};
 }
 
+QVariantList MailModel::scheduledSends() const
+{
+    QVariantList list;
+    if (m_store) {
+        for (const QVariantMap &item : m_store->scheduledOutbox()) {
+            list.append(item);
+        }
+    }
+    return list;
+}
+
 void MailModel::deleteDraft(const QString &id)
 {
+    QString accountId;
+    if (const int idx = indexForId(id); idx >= 0) {
+        accountId = m_messages.at(idx).accountId;
+    }
     if (m_store && id.startsWith(QLatin1String("draft:")) && m_store->deleteLocalMessage(id)) {
+        emit draftDeleted(id, accountId);
         if (m_selectedId == id) {
             m_selectedId.clear();
         }
@@ -787,22 +803,41 @@ QString MailModel::threadKey(const Message &message)
     if (message.folder == QLatin1String("drafts")) {
         return message.id;
     }
-    static const QRegularExpression prefix(
-        QStringLiteral("^\\s*(?:re|fwd?|aw|wg|sv|vs)\\s*(?:\\[\\d+\\])?\\s*:\\s*"),
-        QRegularExpression::CaseInsensitiveOption);
-    QString subject = message.subject;
-    for (int i = 0; i < 8; ++i) {
-        const QString next = QString(subject).remove(prefix);
-        if (next == subject) {
-            break;
-        }
-        subject = next;
+    if (!message.storedThread.isEmpty()) {
+        return message.storedThread;
     }
-    subject = subject.simplified().toLower();
-    if (subject.isEmpty()) {
-        return message.id;
+    const QString key = MailStore::subjectThreadKey(message.accountId, message.subject);
+    return key.isEmpty() ? message.id : key;
+}
+
+void MailModel::muteThread(const QString &id)
+{
+    const int idx = indexForId(id);
+    if (idx < 0) {
+        return;
     }
-    return message.accountId + QLatin1Char('|') + subject;
+    const QString key = threadKey(m_messages.at(idx));
+    m_store->muteThread(m_messages.at(idx).accountId, key);
+    archiveThread(id);
+}
+
+void MailModel::unmuteThread(const QString &id)
+{
+    const int idx = indexForId(id);
+    if (idx >= 0) {
+        m_store->unmuteThread(m_messages.at(idx).accountId, threadKey(m_messages.at(idx)));
+    }
+}
+
+bool MailModel::isThreadMuted(const QString &id) const
+{
+    const int idx = indexForId(id);
+    return idx >= 0 && m_store->isThreadMuted(m_messages.at(idx).accountId, threadKey(m_messages.at(idx)));
+}
+
+QVariantMap MailModel::replyHeaders(const QString &id) const
+{
+    return m_store->replyHeaders(id);
 }
 
 void MailModel::rebuildVisibleRows()
@@ -928,7 +963,7 @@ QVariantMap MailModel::toVariantMap(const Message &message) const
 
 MailModel::Message MailModel::fromVariantMap(const QVariantMap &message) const
 {
-    return {
+    Message result{
         message.value(QStringLiteral("messageId")).toString(),
         message.value(QStringLiteral("sender")).toString(),
         message.value(QStringLiteral("address")).toString(),
@@ -947,6 +982,8 @@ MailModel::Message MailModel::fromVariantMap(const QVariantMap &message) const
         message.value(QStringLiteral("fullBody")).toString(),
         message.value(QStringLiteral("fullBodyLoaded")).toBool()
     };
+    result.storedThread = message.value(QStringLiteral("storedThreadKey")).toString();
+    return result;
 }
 
 void MailModel::requestFullBody(const QString &id)

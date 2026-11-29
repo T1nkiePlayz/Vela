@@ -38,6 +38,8 @@ ApplicationWindow {
         if (tray.closeToTray && tray.available) {
             close.accepted = false
             window.hide()
+            window.releaseResources()
+            tray.trimMemory()
         }
     }
     color: surface
@@ -842,6 +844,18 @@ ApplicationWindow {
 
                                 ToolButton {
                                     visible: Boolean(selected.messageId) && selected.messageFolder === "inbox"
+                                    text: "🔇"
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "Mute thread (archive it and any new replies)"
+                                    palette.buttonText: muted
+                                    onClicked: {
+                                        mailbox.muteThread(selected.messageId)
+                                        ToolTip.show("Thread muted — replies will skip your inbox", 4000)
+                                    }
+                                }
+
+                                ToolButton {
+                                    visible: Boolean(selected.messageId) && selected.messageFolder === "inbox"
                                     text: "☾"
                                     ToolTip.visible: hovered
                                     ToolTip.text: "Snooze"
@@ -1184,6 +1198,7 @@ ApplicationWindow {
                                         border.color: line
                                     }
                                     onClicked: {
+                                        composeReplyTo = selected.messageId || ""
                                         composeTo.text = selected.address || ""
                                         composeSubject.text = selected.subject
                                             ? (/^re:/i.test(selected.subject) ? selected.subject : "Re: " + selected.subject) : ""
@@ -1280,8 +1295,13 @@ ApplicationWindow {
     property string composePendingId: ""
     property double composeScheduledAt: 0
     property string composeDraftId: ""
+    property string composeReplyTo: ""
     property bool composeSkipDraft: false
     property var scheduledSends: []
+
+    function refreshScheduled() { scheduledSends = mailbox.scheduledSends() }
+    Component.onCompleted: refreshScheduled()
+    Timer { interval: 30000; running: scheduledSends.length > 0; repeat: true; onTriggered: refreshScheduled() }
 
     function composeHasContent() {
         return composeTo.text.trim().length > 0 || composeSubject.text.trim().length > 0
@@ -1295,6 +1315,11 @@ ApplicationWindow {
             cc: composeCc.text, bcc: composeBcc.text, subject: composeSubject.text,
             plain: composeFormatter.plain(composeBody.textDocument),
             html: composeFormatter.html(composeBody.textDocument)})
+        if (choice && composeDraftId.length > 0)
+            syncManager.pushDraft(choice.accountId, composeDraftId, choice.address, composeTo.text,
+                                  composeCc.text, composeBcc.text, composeSubject.text,
+                                  composeFormatter.plain(composeBody.textDocument),
+                                  composeFormatter.html(composeBody.textDocument))
     }
 
     function openDraft(id) {
@@ -1306,7 +1331,10 @@ ApplicationWindow {
         composeBcc.text = d.bcc
         composeDialog.showCc = d.cc.length > 0 || d.bcc.length > 0
         composeSubject.text = d.subject
-        composeFormatter.setPlain(composeBody.textDocument, d.plain)
+        if (d.html && d.html.length > 0)
+            composeFormatter.setHtml(composeBody.textDocument, d.html)
+        else
+            composeFormatter.setPlain(composeBody.textDocument, d.plain)
         for (var i = 0; i < composeFrom.model.length; ++i)
             if (composeFrom.model[i].accountId === d.accountId) composeFrom.currentIndex = i
         composeDialog.open()
@@ -1321,6 +1349,7 @@ ApplicationWindow {
         composeBusy = false
         composePendingId = ""
         composeScheduledAt = 0
+        composeReplyTo = ""
         composeDialog.close()
         composeTo.clear()
         composeCc.clear()
@@ -1336,11 +1365,13 @@ ApplicationWindow {
         composeBusy = true
         composeScheduledAt = sendAt
         composeStatus.text = sendAt > 0 ? "Scheduling…" : "Sending…"
+        var rh = composeReplyTo ? mailbox.replyHeaders(composeReplyTo) : ({})
         syncManager.sendMail(choice.accountId, choice.address, composeTo.text, composeCc.text, composeBcc.text,
                              composeSubject.text,
                              composeFormatter.plain(composeBody.textDocument),
                              composeDialog.attachments,
-                             composeFormatter.html(composeBody.textDocument), sendAt)
+                             composeFormatter.html(composeBody.textDocument), sendAt,
+                             rh.inReplyTo || "", rh.references || "")
     }
 
     function laterTime(kind) {
@@ -1363,8 +1394,7 @@ ApplicationWindow {
     Connections {
         target: syncManager
         function onMailSendStateChanged(id, state, error) {
-            if (state !== "queued" && scheduledSends.some(x => x.id === id))
-                scheduledSends = scheduledSends.filter(x => x.id !== id)
+            Qt.callLater(refreshScheduled)
             if (!composeBusy)
                 return
             if (state === "sent") {
@@ -1384,9 +1414,6 @@ ApplicationWindow {
                 composeBusy = false
                 composeStatus.text = "Delivery unknown (" + error + ") — check your Sent folder before resending."
             } else if (state === "queued" && error.length === 0 && composeScheduledAt > 0) {
-                var list = scheduledSends.slice()
-                list.push({ id: id, subject: composeSubject.text || "(no subject)", at: composeScheduledAt })
-                scheduledSends = list
                 resetCompose()
             } else if (state === "queued" && error.length === 0) {
                 composePendingId = id
@@ -1451,13 +1478,14 @@ ApplicationWindow {
             }
             Switch {
                 text: "Close to tray"
-                visible: tray.available
+                enabled: tray.available
                 checked: tray.closeToTray
                 onToggled: tray.closeToTray = checked
             }
             Text {
-                visible: tray.available
-                text: "Keep the window in the system tray when closed. The background process syncs either way; quitting from the tray menu exits the window."
+                text: tray.available
+                    ? "Keep the window in the system tray when closed. The background process syncs either way; the tray menu can quit just the window or stop background sync too."
+                    : "No system tray host was found (KDE has one built in; GNOME needs the AppIndicator extension), so closing the window quits it. Vela keeps looking and enables this when a tray appears."
                 color: muted
                 font.pixelSize: 10
                 wrapMode: Text.Wrap
@@ -1647,7 +1675,7 @@ ApplicationWindow {
                 delegate: RowLayout {
                     width: schedCol.width
                     Text {
-                        text: "Scheduled \u2022 " + modelData.subject + " \u2022 "
+                        text: "Scheduled \u2022 " + (modelData.subject || "(no subject)") + " \u2022 "
                               + new Date(modelData.at).toLocaleString(Qt.locale(), Locale.ShortFormat)
                         color: ink
                         font.pixelSize: 11
@@ -1659,7 +1687,7 @@ ApplicationWindow {
                         flat: true
                         onClicked: {
                             syncManager.undoSend(modelData.id)
-                            scheduledSends = scheduledSends.filter(x => x.id !== modelData.id)
+                            Qt.callLater(refreshScheduled)
                         }
                     }
                 }

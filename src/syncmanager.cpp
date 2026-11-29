@@ -1,4 +1,5 @@
 #include "syncmanager.h"
+#include <QRegularExpression>
 
 #include <QFile>
 #include <QFileInfo>
@@ -666,6 +667,59 @@ void SyncManager::startSend(const QString &outboxId)
         }));
 }
 
+void SyncManager::syncDraft(const QVariantMap &draft)
+{
+    if (!m_store || !m_credentialVault) {
+        return;
+    }
+    QList<MailAccount> accounts;
+    if (!m_store->loadAccounts(&accounts, nullptr)) {
+        return;
+    }
+    const QString accountId = draft.value(QStringLiteral("accountId")).toString();
+    const auto it = std::find_if(accounts.cbegin(), accounts.cend(), [&](const MailAccount &a) {
+        return a.id == accountId && a.enabled && a.provider == MailProvider::PurelyMail;
+    });
+    const QString draftId = draft.value(QStringLiteral("draftId")).toString();
+    if (it == accounts.cend() || draftId.isEmpty()) {
+        return; // Gmail drafts stay local
+    }
+    const QString header = QStringLiteral("<%1@vela.draft>").arg(QString(draftId).remove(QRegularExpression(QStringLiteral("[^A-Za-z0-9-]"))));
+    QByteArray rfc822;
+    if (!draft.value(QStringLiteral("remove")).toBool()) {
+        OutgoingMessage message;
+        message.fromAddress = draft.value(QStringLiteral("from")).toString().trimmed();
+        if (message.fromAddress.isEmpty()) {
+            message.fromAddress = it->defaultFrom.isEmpty() ? it->email : it->defaultFrom;
+        }
+        message.fromName = it->displayName;
+        message.to = draft.value(QStringLiteral("to")).toStringList();
+        message.cc = draft.value(QStringLiteral("cc")).toStringList();
+        message.subject = draft.value(QStringLiteral("subject")).toString();
+        message.plainText = draft.value(QStringLiteral("body")).toString();
+        message.html = draft.value(QStringLiteral("html")).toString();
+        message.messageId = header;
+        QString buildError;
+        rfc822 = MimeBuilder::build(message, &buildError);
+        if (rfc822.isEmpty()) {
+            return;
+        }
+    }
+    const MailAccount account = *it;
+    CredentialVault *vault = m_credentialVault;
+    const PurelyMailSyncEndpoints purely = m_purelyMailEndpoints;
+    m_workerPool.start(QRunnable::create([vault, account, header, rfc822, purely]() {
+        QString secret;
+        bool found = false;
+        QString credentialError;
+        if (vault->load(account.id, CredentialVault::purelyMailPasswordKind(), &secret, &found, &credentialError)
+            && found && !secret.isEmpty()) {
+            PurelyMailImapClient(purely).replaceDraft(account, secret, header, rfc822);
+        }
+        secret.clear();
+    }));
+}
+
 void SyncManager::completeSend(const QString &outboxId, const MailSendResult &result,
                                const MailAccount &account)
 {
@@ -924,6 +978,22 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
     struct RuleAction { QString remoteId; QString kind; bool value; };
     QList<RuleAction> ruleActions;
     if (batch.succeeded && m_store) {
+        // Replies to a muted conversation skip the inbox.
+        for (QVariantMap &m : batch.messages) {
+            if (m.value(QStringLiteral("messageFolder")).toString() != QLatin1String("inbox")
+                || m_store->hasMessage(m.value(QStringLiteral("messageId")).toString())) {
+                continue;
+            }
+            QString key = m_store->computeThreadKey(m);
+            if (key.isEmpty()) {
+                key = MailStore::subjectThreadKey(account.id, m.value(QStringLiteral("subject")).toString());
+            }
+            if (m_store->isThreadMuted(account.id, key)) {
+                m.insert(QStringLiteral("messageFolder"), QStringLiteral("archive"));
+                m.insert(QStringLiteral("unread"), false);
+                ruleActions.append({m.value(QStringLiteral("remoteId")).toString(), QStringLiteral("archive"), true});
+            }
+        }
         const QVariantList rules = RuleBook::load();
         if (!rules.isEmpty()) {
             for (QVariantMap &m : batch.messages) {
@@ -942,7 +1012,7 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
                     ruleActions.append({remoteId, QStringLiteral("star"), true});
                 }
                 if (o.archive || o.trash) {
-                    m.insert(QStringLiteral("folder"), o.trash ? QStringLiteral("trash") : QStringLiteral("archive"));
+                    m.insert(QStringLiteral("messageFolder"), o.trash ? QStringLiteral("trash") : QStringLiteral("archive"));
                     m.insert(QStringLiteral("unread"), false);
                     ruleActions.append({remoteId, o.trash ? QStringLiteral("trash") : QStringLiteral("archive"), true});
                 }

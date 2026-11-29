@@ -97,11 +97,23 @@ public:
     // Epoch milliseconds a queued message is scheduled for (0 = as soon as the undo window ends).
     qint64 outboxSendAt(const QString &id) const;
     // Cancels a message that has not started sending. False if it already left the queue.
+    // Queued messages with a future send time: {id, subject, at (ms since epoch), recipients}.
+    QList<QVariantMap> scheduledOutbox() const;
+    // Thread keys: Gmail threadId, else Message-ID/References/In-Reply-To links to cached
+    // messages, else the normalized subject (also the key for messages cached before v15).
+    static QString subjectThreadKey(const QString &accountId, const QString &subject);
+    QString computeThreadKey(const QVariantMap &message) const;
+    // {inReplyTo, references} to use when replying to a cached message.
+    QVariantMap replyHeaders(const QString &messageId) const;
+    bool muteThread(const QString &accountId, const QString &threadKey);
+    bool unmuteThread(const QString &accountId, const QString &threadKey);
+    bool isThreadMuted(const QString &accountId, const QString &threadKey) const;
     bool cancelQueuedOutbox(const QString &id);
     bool recoverInterruptedSends(QString *error = nullptr);
     bool removePreviewMessages(QString *error = nullptr);
 
 private:
+    void saveThreadLinks(const QVariantMap &message);
     bool initializeSchema(QString *error);
     bool insertOrUpdateMessage(const QVariantMap &message, int sortOrder, QString *error);
 

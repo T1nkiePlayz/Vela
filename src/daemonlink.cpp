@@ -63,6 +63,36 @@ void DaemonLink::send(const QJsonObject &message)
     }
 }
 
+void DaemonLink::quitDaemon()
+{
+    send({{QStringLiteral("op"), QStringLiteral("quit")}});
+    m_socket->flush();
+    m_socket->waitForBytesWritten(500);
+}
+
+void DaemonLink::pushDraft(const QString &accountId, const QString &draftId, const QString &from,
+                           const QString &to, const QString &cc, const QString &bcc,
+                           const QString &subject, const QString &body, const QString &html, bool remove)
+{
+    auto split = [](const QString &text) {
+        QJsonArray array;
+        for (const QString &part : text.split(QRegularExpression(QStringLiteral("[,;\\n]")), Qt::SkipEmptyParts)) {
+            array.append(part.trimmed());
+        }
+        return array;
+    };
+    send({{QStringLiteral("op"), QStringLiteral("draft")}, {QStringLiteral("accountId"), accountId},
+          {QStringLiteral("draftId"), draftId}, {QStringLiteral("from"), from},
+          {QStringLiteral("to"), split(to)}, {QStringLiteral("cc"), split(cc)},
+          {QStringLiteral("subject"), subject}, {QStringLiteral("body"), body},
+          {QStringLiteral("html"), html}, {QStringLiteral("remove"), remove}});
+}
+
+void DaemonLink::removeServerDraft(const QString &draftId, const QString &accountId)
+{
+    pushDraft(accountId, draftId, {}, {}, {}, {}, {}, {}, {}, true);
+}
+
 void DaemonLink::syncNow()
 {
     send({{QStringLiteral("op"), QStringLiteral("syncNow")}});
@@ -70,7 +100,8 @@ void DaemonLink::syncNow()
 
 void DaemonLink::sendMail(const QString &accountId, const QString &from, const QString &to,
                           const QString &cc, const QString &bcc, const QString &subject,
-                          const QString &body, const QStringList &attachments, const QString &html, double sendAtMs)
+                          const QString &body, const QStringList &attachments, const QString &html, double sendAtMs,
+                          const QString &inReplyTo, const QString &references)
 {
     auto split = [](const QString &text) {
         QJsonArray array;
@@ -97,6 +128,8 @@ void DaemonLink::sendMail(const QString &accountId, const QString &from, const Q
           {QStringLiteral("body"), body},
           {QStringLiteral("html"), html},
           {QStringLiteral("sendAt"), qint64(sendAtMs)},
+          {QStringLiteral("inReplyTo"), inReplyTo},
+          {QStringLiteral("references"), references},
           {QStringLiteral("attachments"), QJsonArray::fromStringList(attachments)}});
 }
 

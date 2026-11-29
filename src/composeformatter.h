@@ -14,9 +14,12 @@ public:
     using QObject::QObject;
     static QString toHtml(const QTextDocument &document);
     static QString toPlain(const QTextDocument &document);
+    // Inverse of toHtml for the small tag set it emits (div, ul/li, b, i, u, a, br).
+    static void fromHtml(QTextDocument *document, const QString &html);
 
     Q_INVOKABLE QString html(QQuickTextDocument *document) const;
     Q_INVOKABLE QString plain(QQuickTextDocument *document) const;
+    Q_INVOKABLE void setHtml(QQuickTextDocument *document, const QString &html) const;
     Q_INVOKABLE void setPlain(QQuickTextDocument *document, const QString &text) const;
     Q_INVOKABLE void toggleBold(QQuickTextDocument *document, int start, int end) const;
     Q_INVOKABLE void toggleItalic(QQuickTextDocument *document, int start, int end) const;

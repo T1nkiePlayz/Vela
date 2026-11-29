@@ -47,6 +47,8 @@ public:
     // Validates, builds the MIME message, queues it durably and starts sending.
     // Returns the outbox id, or an empty string with *error set.
     QString sendMessage(const QVariantMap &draft, QString *error);
+    // Mirrors (or with remove=true deletes) a local draft in a PurelyMail Drafts folder, best effort.
+    void syncDraft(const QVariantMap &draft);
     void retryQueuedSends();
     // Undo send: succeeds only while the message is still inside its delay window.
     bool cancelSend(const QString &outboxId);

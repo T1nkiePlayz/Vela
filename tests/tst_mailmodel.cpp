@@ -745,6 +745,79 @@ private slots:
         QCOMPARE(ComposeFormatter::toPlain(doc), QString("a<b>& plain bad ok\nitem"));
     }
 
+    void composeHtmlRoundTrips()
+    {
+        QTextDocument doc;
+        QTextCursor c(&doc);
+        QTextCharFormat bold;
+        bold.setFontWeight(QFont::Bold);
+        c.insertText("a<b>&", bold);
+        c.insertText(" plain", QTextCharFormat());
+        QTextCharFormat link;
+        link.setAnchor(true);
+        link.setAnchorHref("https://example.com/?a=1&b=2");
+        c.insertText(" ok", link);
+        c.insertBlock();
+        c.createList(QTextListFormat::ListDisc);
+        c.insertText("item", QTextCharFormat());
+        const QString html = ComposeFormatter::toHtml(doc);
+        QTextDocument restored;
+        ComposeFormatter::fromHtml(&restored, html);
+        QCOMPARE(ComposeFormatter::toHtml(restored), html);
+        QCOMPARE(ComposeFormatter::toPlain(restored), ComposeFormatter::toPlain(doc));
+    }
+
+    void headerThreadingMuteAndScheduledOutbox()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        MailAccount account;
+        account.id = QStringLiteral("acct");
+        account.email = QStringLiteral("me@example.test");
+        account.provider = MailProvider::PurelyMail;
+        account.enabled = true;
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        auto make = [](const QString &remote, const QString &subject, const QString &rfc, const QString &refs) {
+            return QVariantMap{{QStringLiteral("messageId"), QStringLiteral("m:") + remote},
+                               {QStringLiteral("accountId"), QStringLiteral("acct")},
+                               {QStringLiteral("remoteId"), remote},
+                               {QStringLiteral("sender"), QStringLiteral("S")},
+                               {QStringLiteral("address"), QStringLiteral("s@example.test")},
+                               {QStringLiteral("subject"), subject},
+                               {QStringLiteral("initials"), QStringLiteral("S")},
+                               {QStringLiteral("preview"), QStringLiteral("-")}, {QStringLiteral("body"), QStringLiteral("-")},
+                               {QStringLiteral("fullBody"), QStringLiteral("-")}, {QStringLiteral("time"), QStringLiteral("-")},
+                               {QStringLiteral("receivedAt"), QStringLiteral("2026-01-01T00:00:00.000Z")},
+                               {QStringLiteral("avatarColor"), QStringLiteral("#fff")},
+                               {QStringLiteral("messageFolder"), QStringLiteral("inbox")},
+                               {QStringLiteral("rfcId"), rfc}, {QStringLiteral("references"), refs}};
+        };
+        // The reply changed its subject entirely; headers still tie it to the original.
+        QVERIFY2(store.applySyncBatch(QStringLiteral("acct"),
+                     {make(QStringLiteral("1"), QStringLiteral("Lunch?"), QStringLiteral("<a@x>"), {}),
+                      make(QStringLiteral("2"), QStringLiteral("Totally different"), QStringLiteral("<b@x>"), QStringLiteral("<a@x>"))},
+                     {}, &error), qPrintable(error));
+        QVERIFY2(store.applySyncBatch(QStringLiteral("acct"),
+                     {make(QStringLiteral("3"), QStringLiteral("Re: Totally different"), QStringLiteral("<c@x>"), QStringLiteral("<a@x> <b@x>"))},
+                     {}, &error), qPrintable(error));
+        MailModel model(&store);
+        model.setFolder(QStringLiteral("inbox"));
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.data(model.index(0, 0), MailModel::ThreadCountRole).toInt(), 3);
+        const QVariantMap headers = model.replyHeaders(QStringLiteral("m:3"));
+        QCOMPARE(headers.value(QStringLiteral("inReplyTo")).toString(), QStringLiteral("<c@x>"));
+        QVERIFY(headers.value(QStringLiteral("references")).toString().startsWith(QStringLiteral("<a@x> <b@x>")));
+        model.muteThread(QStringLiteral("m:1"));
+        QVERIFY(store.isThreadMuted(QStringLiteral("acct"), store.computeThreadKey(make(QStringLiteral("4"), QStringLiteral("x"), QStringLiteral("<d@x>"), QStringLiteral("<c@x>")))));
+        QVERIFY(model.isThreadMuted(QStringLiteral("m:2")));
+        model.unmuteThread(QStringLiteral("m:2"));
+        QVERIFY(!model.isThreadMuted(QStringLiteral("m:1")));
+        QVERIFY(model.scheduledSends().isEmpty());
+    }
+
     void rulesMatchCaseInsensitivelyAndTrashBeatsArchive()
     {
         const QVariantList rules = {

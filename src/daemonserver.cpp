@@ -132,6 +132,8 @@ void DaemonServer::onReadyRead(QLocalSocket *socket)
                                       {QStringLiteral("clientRef"), msg.value(QStringLiteral("clientRef"))},
                                       {QStringLiteral("id"), outboxId}}));
             }
+        } else if (op == QLatin1String("draft")) {
+            m_sync->syncDraft(msg.toVariantMap());
         } else if (op == QLatin1String("cancelAccount")) {
             m_sync->cancelAccountSync(msg.value(QStringLiteral("accountId")).toString());
         } else if (op == QLatin1String("prune")) {

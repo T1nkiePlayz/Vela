@@ -360,7 +360,11 @@ QVariantMap gmailMessage(const MailAccount &account, const QString &remoteId,
         {QStringLiteral("unread"), labelIds.contains(QStringLiteral("UNREAD"))},
         {QStringLiteral("starred"), labelIds.contains(QStringLiteral("STARRED"))},
         {QStringLiteral("listUnsubscribe"), headerValue(payload, QStringLiteral("List-Unsubscribe"))},
-        {QStringLiteral("listUnsubscribePost"), headerValue(payload, QStringLiteral("List-Unsubscribe-Post"))}
+        {QStringLiteral("listUnsubscribePost"), headerValue(payload, QStringLiteral("List-Unsubscribe-Post"))},
+        {QStringLiteral("threadId"), object.value(QStringLiteral("threadId")).toString()},
+        {QStringLiteral("rfcId"), headerValue(payload, QStringLiteral("Message-ID"))},
+        {QStringLiteral("inReplyTo"), headerValue(payload, QStringLiteral("In-Reply-To"))},
+        {QStringLiteral("references"), headerValue(payload, QStringLiteral("References"))}
     };
 }
 
@@ -488,7 +492,10 @@ QVariantMap imapMessage(const MailAccount &account, const QByteArray &response,
         {QStringLiteral("starred"), flags.contains(QStringLiteral("\\FLAGGED"))},
         {QStringLiteral("listUnsubscribe"), headers.value(QStringLiteral("list-unsubscribe"))},
         {QStringLiteral("listUnsubscribePost"), headers.value(QStringLiteral("list-unsubscribe-post"))},
-        {QStringLiteral("toHeader"), headers.value(QStringLiteral("to"))}
+        {QStringLiteral("toHeader"), headers.value(QStringLiteral("to"))},
+        {QStringLiteral("rfcId"), headers.value(QStringLiteral("message-id"))},
+        {QStringLiteral("inReplyTo"), headers.value(QStringLiteral("in-reply-to"))},
+        {QStringLiteral("references"), headers.value(QStringLiteral("references"))}
     };
 }
 
@@ -668,7 +675,7 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
         nextPageToken = cursorPageToken;
     } else if (cursorHistoryId.isEmpty()) {
         QUrlQuery query;
-        query.addQueryItem(QStringLiteral("q"), QStringLiteral("in:inbox OR in:sent"));
+        query.addQueryItem(QStringLiteral("q"), QStringLiteral("in:inbox OR in:sent OR in:spam"));
         query.addQueryItem(QStringLiteral("maxResults"), QString::number(kMaximumMessagesPerSync));
         const QJsonObject list = getJson(apiUrl(m_endpoints.apiBaseUrl,
                                                  QStringLiteral("/users/me/messages"), query));
@@ -704,7 +711,7 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
                 return batch;
             }
             QUrlQuery listQuery;
-            listQuery.addQueryItem(QStringLiteral("q"), QStringLiteral("in:inbox OR in:sent"));
+            listQuery.addQueryItem(QStringLiteral("q"), QStringLiteral("in:inbox OR in:sent OR in:spam"));
             listQuery.addQueryItem(QStringLiteral("maxResults"),
                                    QString::number(kMaximumMessagesPerSync));
             const QJsonObject list = getJson(apiUrl(m_endpoints.apiBaseUrl,
@@ -781,6 +788,9 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
         query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("Date"));
         query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("List-Unsubscribe"));
         query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("List-Unsubscribe-Post"));
+        query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("Message-ID"));
+        query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("In-Reply-To"));
+        query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("References"));
         long messageStatus = 0;
         const QJsonObject message = getJson(
             apiUrl(m_endpoints.apiBaseUrl,
@@ -804,6 +814,11 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
             QVariantMap trashed = gmailMessage(account, remoteId, message);
             trashed.insert(QStringLiteral("messageFolder"), QStringLiteral("trash"));
             batch.messages.append(trashed);
+        } else if (labelIds.contains(QStringLiteral("SPAM"))) {
+            QVariantMap junk = gmailMessage(account, remoteId, message);
+            junk.insert(QStringLiteral("messageFolder"), QStringLiteral("junk"));
+            junk.insert(QStringLiteral("unread"), false);
+            batch.messages.append(junk);
         } else if (labelIds.contains(QStringLiteral("INBOX"))) {
             batch.messages.append(gmailMessage(account, remoteId, message));
         } else if (archiveCandidates.contains(remoteId) && !labelIds.contains(QStringLiteral("SENT"))) {
@@ -1248,7 +1263,7 @@ QByteArray fetchCommand(quint64 startUid, quint64 endUid)
 {
     return QByteArrayLiteral("UID FETCH ") + QByteArray::number(startUid) + ':'
         + QByteArray::number(endUid)
-        + QByteArrayLiteral(" (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]"
+        + QByteArrayLiteral(" (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST MESSAGE-ID IN-REPLY-TO REFERENCES)]"
                             " BODY.PEEK[TEXT]<0.512>)");
 }
 
@@ -1846,6 +1861,7 @@ MailActionResult GmailSyncClient::applyActions(const MailAccount &account,
             (item.value ? add : remove).append(QStringLiteral("STARRED"));
         } else if (item.kind == QLatin1String("archive")) {
             remove.append(QStringLiteral("INBOX"));
+            remove.append(QStringLiteral("SPAM")); // archiving a junk message rescues it
         } else if (item.kind == QLatin1String("trash")) {
             trash = true;
         } else {
@@ -2003,4 +2019,71 @@ QString PurelyMailImapClient::appendMessage(const MailAccount &account, const QS
         return reply.error;
     }
     return reply.ok ? QString{} : QString::fromUtf8(reply.status);
+}
+
+QString PurelyMailImapClient::replaceDraft(const MailAccount &account, const QString &password,
+                                           const QString &messageIdHeader, const QByteArray &rfc822,
+                                           SyncCancellationToken cancellation) const
+{
+    QString error;
+    if (!validAccount(account, MailProvider::PurelyMail, password, &error)) {
+        return error;
+    }
+    if (!isSafeImapEndpoint(m_endpoints.imapUrl)) {
+        return QStringLiteral("PurelyMail IMAP must use TLS; plaintext IMAP is allowed only on loopback.");
+    }
+    ImapConnection imap(kMaximumJobDurationMs, cancellation);
+    if (!imap.open(m_endpoints.imapUrl, &error)) {
+        return error;
+    }
+    const QList<ImapConnection::Reply> login = imap.login(account.email, password);
+    if (login.isEmpty() || !login.first().error.isEmpty() || !login.first().ok) {
+        imap.logout();
+        return QStringLiteral("PurelyMail rejected the IMAP login.");
+    }
+    QString folder = QStringLiteral("Drafts");
+    const ImapConnection::Reply list = imap.command(QByteArrayLiteral("LIST \"\" \"*\""));
+    if (list.ok) {
+        static const QRegularExpression drafts(
+            QStringLiteral("^\\* LIST \\([^)]*\\\\Drafts[^)]*\\) (?:\"[^\"]*\"|\\S+) (?:\"([^\"]*)\"|(\\S+))"),
+            QRegularExpression::CaseInsensitiveOption);
+        for (const QByteArray &raw : list.untagged) {
+            const QRegularExpressionMatch m = drafts.match(QString::fromUtf8(raw).section(QLatin1String("\r\n"), 0, 0));
+            if (m.hasMatch()) {
+                folder = m.captured(1).isNull() ? m.captured(2) : m.captured(1);
+                break;
+            }
+        }
+    }
+    QString result;
+    const ImapConnection::Reply select = imap.command("SELECT " + quoteMailbox(folder));
+    if (select.ok && !messageIdHeader.isEmpty() && !messageIdHeader.contains(QLatin1Char('"'))) {
+        const ImapConnection::Reply found = imap.command(
+            "UID SEARCH HEADER Message-ID \"" + messageIdHeader.toUtf8() + "\"");
+        QStringList uids;
+        static const QRegularExpression number(QStringLiteral("\\d+"));
+        for (const QByteArray &raw : found.untagged) {
+            const QString line = QString::fromUtf8(raw).section(QLatin1String("\r\n"), 0, 0);
+            if (line.startsWith(QLatin1String("* SEARCH"), Qt::CaseInsensitive)) {
+                auto it = number.globalMatch(line);
+                while (it.hasNext()) {
+                    uids << it.next().captured();
+                }
+            }
+        }
+        if (!uids.isEmpty()) {
+            imap.command("UID STORE " + uids.join(u',').toUtf8() + " +FLAGS.SILENT (\\Deleted)");
+            imap.command(QByteArrayLiteral("EXPUNGE"));
+        }
+    }
+    if (!rfc822.isEmpty()) {
+        const ImapConnection::Reply reply = imap.append(folder.toUtf8(), QByteArrayLiteral("\\Draft \\Seen"), rfc822);
+        if (!reply.error.isEmpty()) {
+            result = reply.error;
+        } else if (!reply.ok) {
+            result = QString::fromUtf8(reply.status);
+        }
+    }
+    imap.logout();
+    return result;
 }

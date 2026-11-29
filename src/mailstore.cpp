@@ -1,5 +1,6 @@
 #include "mailstore.h"
 
+#include <QRegularExpression>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -174,13 +175,17 @@ bool MailStore::loadMessages(QList<QVariantMap> *messages, QString *error) const
     if (!query.exec(QStringLiteral(
             "SELECT id, sender, address, initials, subject, preview, body, full_body, "
             "full_body_loaded, time_label, "
-            "folder, avatar_color, unread, starred, account_id, remote_id, received_at "
-            "FROM messages ORDER BY sort_order, rowid"))) {
+            "folder, avatar_color, unread, starred, account_id, remote_id, received_at, t.thread_key "
+            "FROM messages LEFT JOIN message_threads t ON t.message_id = messages.id "
+            "ORDER BY sort_order, messages.rowid"))) {
         assignError(error, QStringLiteral("Cannot read cached messages"), query.lastError());
         return false;
     }
 
     messages->clear();
+    // Messages pruned from the cache take their thread links with them.
+    QSqlQuery(m_database).exec(QStringLiteral(
+        "DELETE FROM message_threads WHERE message_id NOT IN (SELECT id FROM messages)"));
     while (query.next()) {
         messages->append({
             {QStringLiteral("messageId"), query.value(0)},
@@ -199,7 +204,8 @@ bool MailStore::loadMessages(QList<QVariantMap> *messages, QString *error) const
             {QStringLiteral("starred"), query.value(13).toBool()},
             {QStringLiteral("accountId"), query.value(14)},
             {QStringLiteral("remoteId"), query.value(15)},
-            {QStringLiteral("receivedAt"), query.value(16)}
+            {QStringLiteral("receivedAt"), query.value(16)},
+            {QStringLiteral("storedThreadKey"), query.value(17)}
         });
     }
     return true;
@@ -883,6 +889,22 @@ qint64 MailStore::outboxSendAt(const QString &id) const
     return query.exec() && query.next() ? query.value(0).toLongLong() : 0;
 }
 
+QList<QVariantMap> MailStore::scheduledOutbox() const
+{
+    QList<QVariantMap> items;
+    QSqlQuery query(m_database);
+    if (query.exec(QStringLiteral("SELECT id, subject, send_at, recipients FROM outbox "
+                                  "WHERE state='queued' AND send_at > 0 ORDER BY send_at"))) {
+        while (query.next()) {
+            items.append({{QStringLiteral("id"), query.value(0)},
+                          {QStringLiteral("subject"), query.value(1)},
+                          {QStringLiteral("at"), query.value(2).toLongLong()},
+                          {QStringLiteral("to"), query.value(3).toString().replace(u'\n', QStringLiteral(", "))}});
+        }
+    }
+    return items;
+}
+
 bool MailStore::cancelQueuedOutbox(const QString &id)
 {
     QSqlQuery query(m_database);
@@ -1112,7 +1134,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 14) {
+    if (version > 15) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -1420,7 +1442,169 @@ bool MailStore::initializeSchema(QString *error)
             return false;
         }
     }
+    if (version < 15) {
+        QSqlQuery schema(m_database);
+        if (!schema.exec(QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS message_threads (message_id TEXT PRIMARY KEY, "
+                "thread_key TEXT NOT NULL, rfc_id TEXT NOT NULL DEFAULT '', refs TEXT NOT NULL DEFAULT '')"))
+            || !schema.exec(QStringLiteral(
+                "CREATE INDEX IF NOT EXISTS message_threads_rfc ON message_threads(rfc_id)"))
+            || !schema.exec(QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS muted_threads (account_id TEXT NOT NULL, thread_key TEXT NOT NULL, "
+                "PRIMARY KEY (account_id, thread_key))"))
+            || !schema.exec(QStringLiteral("PRAGMA user_version=15"))) {
+            assignError(error, QStringLiteral("Cannot migrate threading"), schema.lastError());
+            return false;
+        }
+    }
     return true;
+}
+
+QString MailStore::subjectThreadKey(const QString &accountId, const QString &rawSubject)
+{
+    static const QRegularExpression prefix(
+        QStringLiteral("^\\s*(?:re|fwd?|aw|wg|sv|vs)\\s*(?:\\[\\d+\\])?\\s*:\\s*"),
+        QRegularExpression::CaseInsensitiveOption);
+    QString subject = rawSubject;
+    for (int i = 0; i < 8; ++i) {
+        const QString next = QString(subject).remove(prefix);
+        if (next == subject) {
+            break;
+        }
+        subject = next;
+    }
+    subject = subject.simplified().toLower();
+    return subject.isEmpty() ? QString() : accountId + QLatin1Char('|') + subject;
+}
+
+QString MailStore::computeThreadKey(const QVariantMap &message) const
+{
+    const QString account = message.value(QStringLiteral("accountId")).toString();
+    const QString threadId = message.value(QStringLiteral("threadId")).toString();
+    if (!threadId.isEmpty()) {
+        return QStringLiteral("g|%1|%2").arg(account, threadId);
+    }
+    const QString rfc = message.value(QStringLiteral("rfcId")).toString().trimmed();
+    static const QRegularExpression idPattern(QStringLiteral("<[^<>\\s]+>"));
+    QStringList refs;
+    auto links = idPattern.globalMatch(message.value(QStringLiteral("references")).toString() + u' '
+                                       + message.value(QStringLiteral("inReplyTo")).toString());
+    while (links.hasNext()) {
+        refs << links.next().captured();
+    }
+    if (rfc.isEmpty() && refs.isEmpty()) {
+        return {};
+    }
+    QSqlQuery query(m_database);
+    for (qsizetype i = refs.size() - 1; i >= 0; --i) {
+        query.prepare(QStringLiteral(
+            "SELECT t.thread_key FROM message_threads t JOIN messages m ON m.id = t.message_id "
+            "WHERE m.account_id = :a AND t.rfc_id = :r LIMIT 1"));
+        query.bindValue(QStringLiteral(":a"), account);
+        query.bindValue(QStringLiteral(":r"), refs.at(i));
+        if (query.exec() && query.next()) {
+            return query.value(0).toString();
+        }
+    }
+    if (!rfc.isEmpty()) { // a reply may have been cached before its original
+        query.prepare(QStringLiteral(
+            "SELECT t.thread_key FROM message_threads t JOIN messages m ON m.id = t.message_id "
+            "WHERE m.account_id = :a AND instr(t.refs, :r) > 0 LIMIT 1"));
+        query.bindValue(QStringLiteral(":a"), account);
+        query.bindValue(QStringLiteral(":r"), rfc);
+        if (query.exec() && query.next()) {
+            return query.value(0).toString();
+        }
+    }
+    if (!refs.isEmpty()) {
+        const QString bySubject = subjectThreadKey(account, message.value(QStringLiteral("subject")).toString());
+        if (!bySubject.isEmpty()) {
+            return bySubject;
+        }
+    }
+    return QStringLiteral("m|%1|%2").arg(account, rfc.isEmpty() ? message.value(QStringLiteral("messageId")).toString() : rfc);
+}
+
+void MailStore::saveThreadLinks(const QVariantMap &message)
+{
+    const QString id = message.value(QStringLiteral("messageId")).toString();
+    if (message.value(QStringLiteral("threadId")).toString().isEmpty()
+        && message.value(QStringLiteral("rfcId")).toString().isEmpty()
+        && message.value(QStringLiteral("references")).toString().isEmpty()
+        && message.value(QStringLiteral("inReplyTo")).toString().isEmpty()) {
+        return;
+    }
+    QSqlQuery existing(m_database);
+    existing.prepare(QStringLiteral("SELECT 1 FROM message_threads WHERE message_id = :id"));
+    existing.bindValue(QStringLiteral(":id"), id);
+    if (existing.exec() && existing.next()) {
+        return; // a message keeps the thread it was first filed under
+    }
+    QSqlQuery save(m_database);
+    save.prepare(QStringLiteral(
+        "INSERT OR REPLACE INTO message_threads (message_id, thread_key, rfc_id, refs) "
+        "VALUES (:id, :key, :rfc, :refs)"));
+    save.bindValue(QStringLiteral(":id"), id);
+    save.bindValue(QStringLiteral(":key"), computeThreadKey(message));
+    save.bindValue(QStringLiteral(":rfc"), message.value(QStringLiteral("rfcId")).toString().trimmed());
+    save.bindValue(QStringLiteral(":refs"), (message.value(QStringLiteral("references")).toString() + u' '
+                                              + message.value(QStringLiteral("inReplyTo")).toString()).left(4000));
+    save.exec();
+}
+
+QVariantMap MailStore::replyHeaders(const QString &messageId) const
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("SELECT rfc_id, refs FROM message_threads WHERE message_id = :id"));
+    query.bindValue(QStringLiteral(":id"), messageId);
+    if (!query.exec() || !query.next() || query.value(0).toString().isEmpty()) {
+        return {};
+    }
+    const QString rfc = query.value(0).toString();
+    static const QRegularExpression idPattern(QStringLiteral("<[^<>\\s]+>"));
+    QStringList chain;
+    auto links = idPattern.globalMatch(query.value(1).toString());
+    while (links.hasNext()) {
+        const QString link = links.next().captured();
+        if (!chain.contains(link) && link != rfc) {
+            chain << link;
+        }
+    }
+    chain << rfc;
+    while (chain.size() > 12) {
+        chain.removeAt(1); // keep the root and the most recent ancestors
+    }
+    return {{QStringLiteral("inReplyTo"), rfc}, {QStringLiteral("references"), chain.join(u' ')}};
+}
+
+bool MailStore::muteThread(const QString &accountId, const QString &threadKey)
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("INSERT OR IGNORE INTO muted_threads (account_id, thread_key) VALUES (:a, :k)"));
+    query.bindValue(QStringLiteral(":a"), accountId);
+    query.bindValue(QStringLiteral(":k"), threadKey);
+    return query.exec();
+}
+
+bool MailStore::unmuteThread(const QString &accountId, const QString &threadKey)
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("DELETE FROM muted_threads WHERE account_id = :a AND thread_key = :k"));
+    query.bindValue(QStringLiteral(":a"), accountId);
+    query.bindValue(QStringLiteral(":k"), threadKey);
+    return query.exec();
+}
+
+bool MailStore::isThreadMuted(const QString &accountId, const QString &threadKey) const
+{
+    if (threadKey.isEmpty()) {
+        return false;
+    }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("SELECT 1 FROM muted_threads WHERE account_id = :a AND thread_key = :k"));
+    query.bindValue(QStringLiteral(":a"), accountId);
+    query.bindValue(QStringLiteral(":k"), threadKey);
+    return query.exec() && query.next();
 }
 
 bool MailStore::insertOrUpdateMessage(const QVariantMap &message, int sortOrder, QString *error)
@@ -1445,6 +1629,7 @@ bool MailStore::insertOrUpdateMessage(const QVariantMap &message, int sortOrder,
         assignError(error, QStringLiteral("Cannot save cached message"), query.lastError());
         return false;
     }
+    saveThreadLinks(message);
     const QString unsubscribe = message.value(QStringLiteral("listUnsubscribe")).toString().left(2000);
     if (!unsubscribe.isEmpty()) {
         QSqlQuery save(m_database);

@@ -142,6 +142,11 @@ public:
     QString appendMessage(const MailAccount &account, const QString &password,
                           const QString &mailbox, const QByteArray &rfc822,
                           SyncCancellationToken cancellation = {}) const;
+    // Mirrors a draft into the server's Drafts folder: removes any copy carrying messageIdHeader,
+    // then files rfc822 with \\Draft (an empty rfc822 only removes). Empty error on success.
+    QString replaceDraft(const MailAccount &account, const QString &password,
+                         const QString &messageIdHeader, const QByteArray &rfc822,
+                         SyncCancellationToken cancellation = {}) const;
 
 private:
     PurelyMailSyncEndpoints m_endpoints;

@@ -33,6 +33,14 @@ public:
     void setAutostartEnabled(bool enabled);
 
     Q_INVOKABLE void syncNow();
+    // Asks the daemon to exit (blocks briefly so the request is flushed before we quit).
+    void quitDaemon();
+    // Mirrors a local draft into the PurelyMail Drafts folder (remove=true deletes the server copy).
+    Q_INVOKABLE void pushDraft(const QString &accountId, const QString &draftId, const QString &from,
+                               const QString &to, const QString &cc, const QString &bcc,
+                               const QString &subject, const QString &body, const QString &html,
+                               bool remove = false);
+    void removeServerDraft(const QString &draftId, const QString &accountId);
     void flushActions();
     void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
     Q_INVOKABLE void undoSend(const QString &outboxId);
@@ -46,7 +54,8 @@ public:
     Q_INVOKABLE void sendMail(const QString &accountId, const QString &from, const QString &to,
                               const QString &cc, const QString &bcc, const QString &subject,
                               const QString &body, const QStringList &attachments = {},
-                              const QString &html = {}, double sendAtMs = 0);
+                              const QString &html = {}, double sendAtMs = 0,
+                              const QString &inReplyTo = {}, const QString &references = {});
 
 signals:
     void openMessageRequested(const QString &messageId);
