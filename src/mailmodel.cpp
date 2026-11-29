@@ -271,6 +271,11 @@ int MailModel::unreadCount() const
     return unreadForFolder(QStringLiteral("inbox"));
 }
 
+QVariantList MailModel::suggestContacts(const QString &text) const
+{
+    return m_store ? m_store->suggestContacts(text) : QVariantList{};
+}
+
 int MailModel::unreadForFolder(const QString &folderName) const
 {
     return static_cast<int>(std::count_if(m_messages.cbegin(), m_messages.cend(),

@@ -46,6 +46,7 @@ public:
     int unreadCount() const;
     Q_INVOKABLE int unreadForFolder(const QString &folder) const;
 
+    Q_INVOKABLE QVariantList suggestContacts(const QString &text) const;
     Q_INVOKABLE void setFolder(const QString &folder);
     Q_INVOKABLE void setSearchText(const QString &text);
     Q_INVOKABLE void selectMessage(const QString &id);

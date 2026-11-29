@@ -118,6 +118,32 @@ bool MailStore::open(const QString &databasePath, QString *error)
     return true;
 }
 
+QVariantList MailStore::suggestContacts(const QString &text, int limit) const
+{
+    QVariantList out;
+    const QString needle = text.trimmed();
+    if (!m_database.isOpen() || needle.size() < 1) {
+        return out;
+    }
+    QString escaped = needle;
+    escaped.replace(u'\\', QStringLiteral("\\\\")).replace(u'%', QStringLiteral("\\%")).replace(u'_', QStringLiteral("\\_"));
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "SELECT address, MAX(sender), COUNT(*) AS n FROM messages "
+        "WHERE address LIKE :p ESCAPE '\\' OR sender LIKE :p ESCAPE '\\' "
+        "GROUP BY lower(address) HAVING address LIKE '%@%' ORDER BY n DESC LIMIT :l"));
+    query.bindValue(QStringLiteral(":p"), QLatin1Char('%') + escaped + QLatin1Char('%'));
+    query.bindValue(QStringLiteral(":l"), limit);
+    if (!query.exec()) {
+        return out;
+    }
+    while (query.next()) {
+        out.append(QVariantMap{{QStringLiteral("address"), query.value(0).toString()},
+                               {QStringLiteral("name"), query.value(1).toString()}});
+    }
+    return out;
+}
+
 bool MailStore::loadMessages(QList<QVariantMap> *messages, QString *error) const
 {
     if (!m_database.isOpen() || !messages) {

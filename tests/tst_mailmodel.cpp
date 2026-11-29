@@ -1781,6 +1781,36 @@ private slots:
         QSettings().remove(QStringLiteral("send/undoSeconds"));
     }
 
+    void contactSuggestionsRankByFrequencyAndEscapeWildcards()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        MailAccount account;
+        account.id = QStringLiteral("contacts-account");
+        account.provider = MailProvider::PurelyMail;
+        account.email = QStringLiteral("owner@example.test");
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        QList<QVariantMap> batch;
+        auto add = [&](int n, const QString &name, const QString &address) {
+            batch.append(QVariantMap{
+                {"messageId", QString("m%1").arg(n)}, {"accountId", account.id}, {"remoteId", QString::number(n)},
+                {"sender", name}, {"address", address}, {"initials", "X"}, {"subject", "s"}, {"preview", "p"},
+                {"body", "p"}, {"time", "1"}, {"messageFolder", "inbox"}, {"avatarColor", "#fff"},
+                {"unread", false}, {"starred", false}});
+        };
+        add(1, "Alice", "alice@example.test");
+        add(2, "Alice B", "alice@example.test");
+        add(3, "Alina", "alina@example.test");
+        QVERIFY2(store.applySyncBatch(account.id, batch, {}, &error), qPrintable(error));
+        const QVariantList hits = store.suggestContacts(QStringLiteral("ali"));
+        QCOMPARE(hits.size(), 2);
+        QCOMPARE(hits.first().toMap().value("address").toString(), QString("alice@example.test"));
+        QVERIFY(store.suggestContacts(QStringLiteral("%")).isEmpty());
+    }
+
     void accountSchemaDoesNotStoreCredentials()
     {
         QTemporaryDir directory;

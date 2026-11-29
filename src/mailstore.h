@@ -23,6 +23,8 @@ public:
     MailStore &operator=(const MailStore &) = delete;
 
     bool open(const QString &databasePath, QString *error = nullptr);
+    // Most frequent correspondents whose name or address contains the text.
+    QVariantList suggestContacts(const QString &text, int limit = 6) const;
     bool loadMessages(QList<QVariantMap> *messages, QString *error = nullptr) const;
     bool saveMessages(const QList<QVariantMap> &messages, QString *error = nullptr);
     bool saveMessage(const QVariantMap &message, int sortOrder, QString *error = nullptr);

@@ -1329,6 +1329,46 @@ ApplicationWindow {
                 color: ink
                 font.pixelSize: 12
                 inputMethodHints: Qt.ImhEmailCharactersOnly
+                property var suggestions: []
+                readonly property int tokenStart: Math.max(text.lastIndexOf(","), text.lastIndexOf(";")) + 1
+                onTextChanged: {
+                    const token = text.substring(tokenStart).trim()
+                    suggestions = activeFocus && token.length >= 2 ? mailbox.suggestContacts(token) : []
+                }
+                onActiveFocusChanged: if (!activeFocus) suggestions = []
+                Keys.onPressed: function(event) {
+                    if (event.key === Qt.Key_Tab && suggestions.length > 0) {
+                        pickSuggestion(suggestions[0].address)
+                        event.accepted = true
+                    }
+                }
+                function pickSuggestion(address) {
+                    text = text.substring(0, tokenStart).replace(/\s+$/, "") + (tokenStart > 0 ? " " : "")
+                            + address + ", "
+                    suggestions = []
+                    cursorPosition = text.length
+                }
+                Popup {
+                    y: parent.height
+                    width: parent.width
+                    padding: 4
+                    visible: composeTo.suggestions.length > 0
+                    focus: false
+                    closePolicy: Popup.NoAutoClose
+                    background: Rectangle { radius: 8; color: surface; border.width: 1; border.color: line }
+                    contentItem: Column {
+                        Repeater {
+                            model: composeTo.suggestions
+                            delegate: ItemDelegate {
+                                width: parent.width
+                                height: 30
+                                text: (modelData.name && modelData.name !== modelData.address
+                                       ? modelData.name + "  " : "") + "<" + modelData.address + ">"
+                                onClicked: composeTo.pickSuggestion(modelData.address)
+                            }
+                        }
+                    }
+                }
             }
             Rectangle { Layout.fillWidth: true; height: 1; color: line }
 
