@@ -1,0 +1,278 @@
+#include "htmlsanitizer.h"
+
+#include <QSet>
+#include <QStringList>
+#include <QUrl>
+
+namespace HtmlSanitizer {
+namespace {
+
+constexpr qsizetype kMaxOutput = 2 * 1024 * 1024;
+constexpr qsizetype kMaxInput = 4 * 1024 * 1024;
+constexpr int kMaxDepth = 100;
+
+const QSet<QString> &allowed()
+{
+    static const QSet<QString> tags{
+        "a", "b", "strong", "i", "em", "u", "s", "strike", "small", "big", "sub", "sup", "code", "pre",
+        "p", "div", "span", "br", "hr", "blockquote", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+        "table", "thead", "tbody", "tfoot", "tr", "td", "th", "center", "font"};
+    return tags;
+}
+
+const QSet<QString> &voidTags()
+{
+    static const QSet<QString> tags{"br", "hr"};
+    return tags;
+}
+
+// Content of these is discarded entirely.
+const QSet<QString> &dropWithContent()
+{
+    static const QSet<QString> tags{"script", "style", "head", "title", "iframe", "object", "embed", "svg",
+                                    "math", "form", "template", "noscript", "applet", "audio", "video",
+                                    "canvas", "select", "textarea", "button", "frameset"};
+    return tags;
+}
+
+QString escape(const QString &s)
+{
+    QString out;
+    out.reserve(s.size());
+    for (const QChar c : s) {
+        if (c == u'<') {
+            out += QStringLiteral("&lt;");
+        } else if (c == u'>') {
+            out += QStringLiteral("&gt;");
+        } else if (c == u'&') {
+            out += QStringLiteral("&amp;");
+        } else if (c == u'"') {
+            out += QStringLiteral("&quot;");
+        } else if (c.unicode() >= 0x20 || c == u'\n' || c == u'\t') {
+            out += c;
+        }
+    }
+    return out;
+}
+
+QString decodeEntitiesMinimal(const QString &s)
+{
+    QString r = s;
+    r.replace(QStringLiteral("&quot;"), QStringLiteral("\""));
+    r.replace(QStringLiteral("&#39;"), QStringLiteral("'"));
+    r.replace(QStringLiteral("&amp;"), QStringLiteral("&"));
+    return r;
+}
+
+QString safeHref(const QString &raw)
+{
+    QString v = decodeEntitiesMinimal(raw).trimmed();
+    QString stripped;
+    for (const QChar c : v) { // browsers ignore control chars/whitespace inside schemes
+        if (c.unicode() > 0x20 && c.unicode() != 0x7f) {
+            stripped += c;
+        }
+    }
+    const QUrl url(stripped, QUrl::StrictMode);
+    const QString scheme = url.scheme().toLower();
+    if (!url.isValid() || (scheme != QLatin1String("http") && scheme != QLatin1String("https")
+                           && scheme != QLatin1String("mailto"))) {
+        return {};
+    }
+    if (scheme != QLatin1String("mailto") && url.host().isEmpty()) {
+        return {};
+    }
+    return stripped.left(2048);
+}
+
+bool isNameChar(QChar c) { return c.isLetterOrNumber() || c == u'-' || c == u':' || c == u'_'; }
+
+} // namespace
+
+Result sanitize(const QString &input)
+{
+    Result result;
+    const QString in = input.size() > kMaxInput ? input.left(kMaxInput) : input;
+    result.truncated = input.size() > kMaxInput;
+    QString out;
+    QStringList stack;
+    QString skipUntil; // inside a dropped element
+    int skipDepth = 0;
+    const qsizetype n = in.size();
+    qsizetype i = 0;
+
+    auto closeAll = [&]() {
+        while (!stack.isEmpty()) {
+            out += QStringLiteral("</") + stack.takeLast() + u'>';
+        }
+    };
+
+    while (i < n) {
+        if (out.size() > kMaxOutput) {
+            result.truncated = true;
+            break;
+        }
+        if (in.at(i) != u'<') {
+            const qsizetype next = in.indexOf(u'<', i);
+            const qsizetype end = next < 0 ? n : next;
+            if (skipUntil.isEmpty()) {
+                const QString text = in.mid(i, end - i);
+                // Keep well-formed entities, escape the rest.
+                QString piece;
+                qsizetype k = 0;
+                while (k < text.size()) {
+                    if (text.at(k) == u'&') {
+                        const qsizetype semi = text.indexOf(u';', k);
+                        if (semi > k && semi - k <= 10) {
+                            bool ok = true;
+                            for (qsizetype m = k + 1; m < semi; ++m) {
+                                ok = ok && (text.at(m).isLetterOrNumber() || text.at(m) == u'#');
+                            }
+                            if (ok) {
+                                piece += text.mid(k, semi - k + 1);
+                                k = semi + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    piece += escape(text.mid(k, 1));
+                    ++k;
+                }
+                out += piece;
+            }
+            i = end;
+            continue;
+        }
+        if (in.mid(i, 4) == QLatin1String("<!--")) {
+            const qsizetype e = in.indexOf(QLatin1String("-->"), i + 4);
+            i = e < 0 ? n : e + 3;
+            continue;
+        }
+        if (i + 1 < n && (in.at(i + 1) == u'!' || in.at(i + 1) == u'?')) {
+            const qsizetype e = in.indexOf(u'>', i);
+            i = e < 0 ? n : e + 1;
+            continue;
+        }
+        qsizetype j = i + 1;
+        const bool closing = j < n && in.at(j) == u'/';
+        if (closing) {
+            ++j;
+        }
+        const qsizetype nameStart = j;
+        while (j < n && isNameChar(in.at(j))) {
+            ++j;
+        }
+        if (j == nameStart) { // stray "<"
+            if (skipUntil.isEmpty()) {
+                out += QStringLiteral("&lt;");
+            }
+            ++i;
+            continue;
+        }
+        const QString name = in.mid(nameStart, j - nameStart).toLower();
+        // Attributes.
+        QString href;
+        bool selfClose = false;
+        while (j < n && in.at(j) != u'>') {
+            if (in.at(j).isSpace()) {
+                ++j;
+                continue;
+            }
+            if (in.at(j) == u'/') {
+                selfClose = true;
+                ++j;
+                continue;
+            }
+            selfClose = false;
+            const qsizetype aStart = j;
+            while (j < n && !in.at(j).isSpace() && in.at(j) != u'=' && in.at(j) != u'>' && in.at(j) != u'/') {
+                ++j;
+            }
+            const QString attr = in.mid(aStart, j - aStart).toLower();
+            while (j < n && in.at(j).isSpace()) {
+                ++j;
+            }
+            QString value;
+            if (j < n && in.at(j) == u'=') {
+                ++j;
+                while (j < n && in.at(j).isSpace()) {
+                    ++j;
+                }
+                if (j < n && (in.at(j) == u'"' || in.at(j) == u'\'')) {
+                    const QChar q = in.at(j++);
+                    const qsizetype e = in.indexOf(q, j);
+                    value = in.mid(j, (e < 0 ? n : e) - j);
+                    j = e < 0 ? n : e + 1;
+                } else {
+                    const qsizetype vs = j;
+                    while (j < n && !in.at(j).isSpace() && in.at(j) != u'>') {
+                        ++j;
+                    }
+                    value = in.mid(vs, j - vs);
+                }
+            }
+            if (name == QLatin1String("a") && attr == QLatin1String("href")) {
+                href = safeHref(value);
+            }
+        }
+        i = j < n ? j + 1 : n;
+
+        if (!skipUntil.isEmpty()) {
+            if (name == skipUntil) {
+                if (closing) {
+                    if (--skipDepth <= 0) {
+                        skipUntil.clear();
+                    }
+                } else if (!selfClose) {
+                    ++skipDepth;
+                }
+            }
+            continue;
+        }
+        if (!closing && dropWithContent().contains(name)) {
+            if (!selfClose) {
+                skipUntil = name;
+                skipDepth = 1;
+            }
+            continue;
+        }
+        if (name == QLatin1String("img") || name == QLatin1String("picture") || name == QLatin1String("source")) {
+            if (!closing && name == QLatin1String("img")) {
+                ++result.blockedImages;
+            }
+            continue;
+        }
+        if (!allowed().contains(name)) {
+            continue; // unknown tag: drop the tag, keep its text
+        }
+        if (closing) {
+            const qsizetype pos = stack.lastIndexOf(name);
+            if (pos < 0) {
+                continue;
+            }
+            while (stack.size() > pos) {
+                out += QStringLiteral("</") + stack.takeLast() + u'>';
+            }
+            continue;
+        }
+        if (voidTags().contains(name)) {
+            out += QLatin1Char('<') + name + QStringLiteral(">");
+            continue;
+        }
+        if (stack.size() >= kMaxDepth) {
+            continue;
+        }
+        if (name == QLatin1String("a")) {
+            out += href.isEmpty() ? QStringLiteral("<a>")
+                                  : QStringLiteral("<a href=\"") + escape(href) + QStringLiteral("\">");
+        } else {
+            out += QLatin1Char('<') + name + u'>';
+        }
+        stack << name;
+    }
+    closeAll();
+    result.html = out;
+    return result;
+}
+
+} // namespace HtmlSanitizer

@@ -16,6 +16,9 @@ QString plainTextBody(const QByteArray &rawMessage);
 //  links:[{host,url,deceptive}], trackers, warnings:[...]}. Nothing is fetched or rendered.
 QString inspectJson(const QByteArray &rawMessage);
 
+// First text/html part, decoded to Unicode (untrusted; must be sanitized before display).
+QString htmlPart(const QByteArray &rawMessage);
+
 QString htmlToText(const QString &html);
 QByteArray decodeQuotedPrintable(const QByteArray &input);
 

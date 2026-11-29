@@ -59,6 +59,10 @@ qt_add_executable(veladaemon
     src/imapconnection.h
     src/imapidlewatcher.cpp
     src/imapidlewatcher.h
+    src/htmlsandbox.cpp
+    src/htmlsandbox.h
+    src/htmlsanitizer.cpp
+    src/htmlsanitizer.h
     src/mimeparser.cpp
     src/mimeparser.h
     src/mimebuilder.cpp
@@ -83,6 +87,16 @@ target_link_libraries(veladaemon PRIVATE
 )
 target_compile_definitions(veladaemon PRIVATE VELA_VERSION="${PROJECT_VERSION}")
 target_compile_options(veladaemon PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>
+)
+
+qt_add_executable(velarender
+    src/renderermain.cpp
+    src/htmlsanitizer.cpp
+    src/htmlsanitizer.h
+)
+target_link_libraries(velarender PRIVATE Qt6::Core)
+target_compile_options(velarender PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>
 )
 
@@ -130,6 +144,10 @@ if(BUILD_TESTING)
         src/imapconnection.h
         src/imapidlewatcher.cpp
         src/imapidlewatcher.h
+        src/htmlsandbox.cpp
+        src/htmlsandbox.h
+        src/htmlsanitizer.cpp
+        src/htmlsanitizer.h
         src/mimeparser.cpp
         src/mimeparser.h
         src/mimebuilder.cpp

@@ -323,7 +323,7 @@ bool MailStore::hasMessage(const QString &messageId) const
 
 bool MailStore::saveInsights(const QString &messageId, const QString &json)
 {
-    if (!m_database.isOpen() || messageId.isEmpty() || json.size() > 64 * 1024) {
+    if (!m_database.isOpen() || messageId.isEmpty() || json.size() > 3 * 1024 * 1024) {
         return false;
     }
     QSqlQuery query(m_database);

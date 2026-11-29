@@ -112,6 +112,58 @@ QByteArray decodeBody(const QByteArray &body, const QString &encoding)
     return body;
 }
 
+QList<QByteArray> splitParts(const QByteArray &body, const QString &boundary)
+{
+    QList<QByteArray> parts;
+    const QByteArray delim = "--" + boundary.toLatin1();
+    qsizetype pos = body.indexOf(delim);
+    while (pos >= 0) {
+        const qsizetype lineEnd = body.indexOf('\n', pos);
+        if (lineEnd < 0 || body.mid(pos + delim.size(), 2) == "--") {
+            break;
+        }
+        const qsizetype next = body.indexOf("\n" + delim, lineEnd);
+        if (next < 0) {
+            parts << body.mid(lineEnd + 1);
+            break;
+        }
+        qsizetype end = next;
+        if (end > lineEnd && body.at(end - 1) == '\r') {
+            --end;
+        }
+        parts << body.mid(lineEnd + 1, end - lineEnd - 1);
+        pos = next + 1;
+    }
+    return parts;
+}
+
+QString findHtml(const QByteArray &raw, int depth, int *partsLeft)
+{
+    if (depth > kMaxDepth || --(*partsLeft) < 0) {
+        return {};
+    }
+    const Headers h = parseHeaders(raw);
+    const ContentType ct = parseContentType(h.values.value(QStringLiteral("content-type")));
+    if (h.values.value(QStringLiteral("content-disposition")).toLower().startsWith(QLatin1String("attachment"))) {
+        return {};
+    }
+    if (ct.type.startsWith(QLatin1String("multipart/")) && !ct.boundary.isEmpty()) {
+        const QList<QByteArray> parts = splitParts(raw.mid(h.bodyStart), ct.boundary);
+        for (const QByteArray &part : parts) {
+            const QString html = findHtml(part, depth + 1, partsLeft);
+            if (!html.isEmpty()) {
+                return html;
+            }
+        }
+        return {};
+    }
+    if (ct.type == QLatin1String("text/html")) {
+        return decodeText(decodeBody(raw.mid(h.bodyStart),
+                                     h.values.value(QStringLiteral("content-transfer-encoding"))), ct.charset);
+    }
+    return {};
+}
+
 QString walk(const QByteArray &raw, int depth, int *partsLeft)
 {
     if (depth > kMaxDepth || --(*partsLeft) < 0) {
@@ -125,26 +177,7 @@ QString walk(const QByteArray &raw, int depth, int *partsLeft)
         return {};
     }
     if (ct.type.startsWith(QLatin1String("multipart/")) && !ct.boundary.isEmpty()) {
-        const QByteArray delim = "--" + ct.boundary.toLatin1();
-        QList<QByteArray> parts;
-        qsizetype pos = body.indexOf(delim);
-        while (pos >= 0) {
-            const qsizetype lineEnd = body.indexOf('\n', pos);
-            if (lineEnd < 0 || body.mid(pos + delim.size(), 2) == "--") {
-                break;
-            }
-            const qsizetype next = body.indexOf("\n" + delim, lineEnd);
-            if (next < 0) {
-                parts << body.mid(lineEnd + 1);
-                break;
-            }
-            qsizetype end = next;
-            if (end > lineEnd && body.at(end - 1) == '\r') {
-                --end;
-            }
-            parts << body.mid(lineEnd + 1, end - lineEnd - 1);
-            pos = next + 1;
-        }
+        const QList<QByteArray> parts = splitParts(body, ct.boundary);
         if (ct.type == QLatin1String("multipart/alternative")) {
             QString html;
             for (const QByteArray &part : parts) {
@@ -458,6 +491,12 @@ QString htmlToText(const QString &htmlIn)
     static const QRegularExpression blankRuns(QStringLiteral("[ \\t]*\\n(?:[ \\t]*\\n){2,}"));
     out.replace(blankRuns, QStringLiteral("\n\n"));
     return out.trimmed();
+}
+
+QString htmlPart(const QByteArray &rawMessage)
+{
+    int partsLeft = kMaxParts;
+    return findHtml(rawMessage, 0, &partsLeft);
 }
 
 QString plainTextBody(const QByteArray &rawMessage)

@@ -799,7 +799,34 @@ ApplicationWindow {
 
                             Item { Layout.preferredHeight: 29 }
 
+                            readonly property var richInfo: {
+                                try { return selected.insights ? JSON.parse(selected.insights) : null }
+                                catch (e) { return null }
+                            }
+                            readonly property bool hasHtml: richInfo !== null && Boolean(richInfo.html)
+                            property bool htmlOn: true
+
+                            RowLayout {
+                                visible: parent.hasHtml
+                                Layout.fillWidth: true
+                                spacing: 10
+                                Text {
+                                    text: parent.parent.htmlOn
+                                          ? "Formatted (sanitized" + (parent.parent.richInfo.blockedImages > 0
+                                              ? ", " + parent.parent.richInfo.blockedImages + " image(s) blocked)" : ")")
+                                          : "Plain text"
+                                    color: muted
+                                    font.pixelSize: 11
+                                }
+                                Button {
+                                    flat: true
+                                    text: parent.parent.htmlOn ? "Show plain text" : "Show formatted"
+                                    onClicked: parent.parent.htmlOn = !parent.parent.htmlOn
+                                }
+                            }
+
                             Text {
+                                visible: !parent.hasHtml || !parent.htmlOn
                                 text: selectedBody
                                 color: secondaryText
                                 font.pixelSize: 13
@@ -807,6 +834,18 @@ ApplicationWindow {
                                 wrapMode: Text.Wrap
                                 textFormat: Text.PlainText
                                 Layout.fillWidth: true
+                            }
+
+                            Text {
+                                visible: parent.hasHtml && parent.htmlOn
+                                text: parent.hasHtml ? parent.richInfo.html : ""
+                                color: secondaryText
+                                linkColor: accent
+                                font.pixelSize: 13
+                                wrapMode: Text.Wrap
+                                textFormat: Text.RichText
+                                Layout.fillWidth: true
+                                onLinkActivated: link => { linkConfirm.target = link; linkConfirm.open() }
                             }
 
                             Text {
@@ -1022,6 +1061,24 @@ ApplicationWindow {
             } else if (state === "queued" && error.length > 0) {
                 composeStatus.text = "Temporary problem, retrying: " + error
             }
+        }
+    }
+
+    Dialog {
+        id: linkConfirm
+        property string target: ""
+        title: "Open this link?"
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(460, window.width - 40)
+        standardButtons: Dialog.Open | Dialog.Cancel
+        onAccepted: Qt.openUrlExternally(target)
+        Text {
+            width: parent.width
+            text: linkConfirm.target
+            color: ink
+            wrapMode: Text.WrapAnywhere
+            font.pixelSize: 12
         }
     }
 

@@ -3,6 +3,7 @@
 #include "credentialvault.h"
 #include "imapconnection.h"
 #include "mimebuilder.h"
+#include "htmlsandbox.h"
 #include "mimeparser.h"
 #include "smtpclient.h"
 
@@ -237,7 +238,8 @@ QString decodeBase64Url(const QString &encodedText)
 bool findPlainTextPart(const QJsonObject &part,
                        QString *plainText,
                        int depth,
-                       int *partsRemaining)
+                       int *partsRemaining,
+                       const QString &wantedMime = QStringLiteral("text/plain"))
 {
     if (depth > 64 || !partsRemaining || *partsRemaining <= 0) {
         return false;
@@ -246,7 +248,7 @@ bool findPlainTextPart(const QJsonObject &part,
     const QString mimeType = part.value(QStringLiteral("mimeType")).toString().toLower();
     const QString filename = part.value(QStringLiteral("filename")).toString();
     const QJsonObject body = part.value(QStringLiteral("body")).toObject();
-    if (mimeType == QStringLiteral("text/plain") && filename.isEmpty()
+    if (mimeType == wantedMime && filename.isEmpty()
         && body.contains(QStringLiteral("data"))) {
         *plainText = decodeBase64Url(body.value(QStringLiteral("data")).toString());
         plainText->replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
@@ -255,7 +257,7 @@ bool findPlainTextPart(const QJsonObject &part,
     }
 
     for (const QJsonValue &child : part.value(QStringLiteral("parts")).toArray()) {
-        if (findPlainTextPart(child.toObject(), plainText, depth + 1, partsRemaining)) {
+        if (findPlainTextPart(child.toObject(), plainText, depth + 1, partsRemaining, wantedMime)) {
             return true;
         }
     }
@@ -892,9 +894,15 @@ MailFullBodyResult GmailSyncClient::fetchPlainTextBody(
     }
     const QJsonObject payload = message.value(QStringLiteral("payload")).toObject();
     int partsRemaining = 4096;
+    QString html;
+    int htmlParts = 4096;
+    const bool hasHtml = findPlainTextPart(payload, &html, 0, &htmlParts, QStringLiteral("text/html"));
     if (!findPlainTextPart(payload, &result.plainText, 0, &partsRemaining)) {
-        result.plainText = QStringLiteral(
-            "No plain-text alternative could be safely displayed. HTML content was not rendered.");
+        result.plainText = hasHtml ? MimeParser::htmlToText(html)
+                                   : QStringLiteral("No readable content was found in this message.");
+    }
+    if (hasHtml) {
+        result.insights = HtmlSandbox::attachHtml(QStringLiteral("{}"), html);
     }
     curl_easy_cleanup(curl);
     result.succeeded = true;
@@ -1218,7 +1226,7 @@ MailFullBodyResult PurelyMailImapClient::fetchPlainTextBody(const MailAccount &a
         result.error = QStringLiteral("The message no longer exists on the server.");
         return result;
     }
-    result.insights = MimeParser::inspectJson(raw);
+    result.insights = HtmlSandbox::attachHtml(MimeParser::inspectJson(raw), MimeParser::htmlPart(raw));
     result.plainText = MimeParser::plainTextBody(raw);
     if (result.plainText.isEmpty()) {
         result.plainText = QStringLiteral("This message has no readable text content.");

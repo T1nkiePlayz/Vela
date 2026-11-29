@@ -3,6 +3,7 @@
 #include "credentialvault.h"
 #include "gmailidentityverifier.h"
 #include "gmailoauthsession.h"
+#include "htmlsanitizer.h"
 #include "imapidlewatcher.h"
 #include "mailmodel.h"
 #include "mailstore.h"
@@ -922,8 +923,8 @@ private slots:
         });
         QVERIFY(waitForWorker(htmlFinished, htmlWorker));
         QVERIFY2(htmlResult.succeeded, qPrintable(htmlResult.error));
-        QVERIFY(htmlResult.plainText.contains(QStringLiteral("HTML content was not rendered")));
-        QVERIFY(!htmlResult.plainText.contains(QStringLiteral("secret")));
+        QCOMPARE(htmlResult.plainText, QStringLiteral("secret"));
+        QVERIFY(htmlResult.insights.contains(QStringLiteral("<b>secret</b>")));
     }
 
     void gmailSyncRefreshesAndUsesIncrementalHistory()
@@ -1250,6 +1251,33 @@ private slots:
         QVERIFY(waitForWorker(finished, worker));
         QVERIFY2(result.succeeded, qPrintable(result.error));
         QCOMPARE(result.plainText, QStringLiteral("Café plain"));
+    }
+
+    void htmlSanitizerStripsActiveContentAndKeepsStructure()
+    {
+        const auto r = HtmlSanitizer::sanitize(QStringLiteral(
+            "<html><head><title>x</title><style>p{}</style></head><body onload=alert(1)>"
+            "<script>alert(1)</script><p style=\"x\">Hi <b>there</b> &amp; <i>you</i></p>"
+            "<img src=\"https://t.example/p.gif\"><a href=\"javascript:alert(1)\">bad</a>"
+            "<a href=\" JaVa\tscript:alert(1)\">bad2</a>"
+            "<a href=\"https://ok.example/x\" onclick=\"x()\">good</a>"
+            "<iframe src=//evil></iframe><form><input></form>1 < 2<!-- c --><u>open"));
+        QVERIFY(!r.html.contains(QStringLiteral("script"), Qt::CaseInsensitive));
+        QVERIFY(!r.html.contains(QStringLiteral("alert")));
+        QVERIFY(!r.html.contains(QStringLiteral("onclick")));
+        QVERIFY(!r.html.contains(QStringLiteral("<img")));
+        QVERIFY(!r.html.contains(QStringLiteral("style")));
+        QVERIFY(!r.html.contains(QStringLiteral("iframe")));
+        QVERIFY(r.html.contains(QStringLiteral("<b>there</b>")));
+        QVERIFY(r.html.contains(QStringLiteral("&amp;")));
+        QVERIFY(r.html.contains(QStringLiteral("<a href=\"https://ok.example/x\">good</a>")));
+        QVERIFY(r.html.contains(QStringLiteral("1 &lt; 2")));
+        QVERIFY(r.html.endsWith(QStringLiteral("<u>open</u>")));
+        QCOMPARE(r.blockedImages, 1);
+        QCOMPARE(MimeParser::htmlPart("Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n"
+                                      "--b\r\nContent-Type: text/plain\r\n\r\nplain\r\n"
+                                      "--b\r\nContent-Type: text/html\r\n\r\n<b>h</b>\r\n--b--\r\n"),
+                 QStringLiteral("<b>h</b>"));
     }
 
     void imapIdleWatcherReportsPushedMailAndRenews()
