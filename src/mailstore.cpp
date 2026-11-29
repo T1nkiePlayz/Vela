@@ -235,6 +235,76 @@ bool MailStore::saveMessage(const QVariantMap &message, int sortOrder, QString *
     return true;
 }
 
+bool MailStore::enqueueAction(const QString &accountId, const QString &remoteId, const QString &kind,
+                              bool value)
+{
+    if (!m_database.isOpen() || accountId.isEmpty() || remoteId.isEmpty() || kind.isEmpty()) {
+        return false;
+    }
+    QSqlQuery del(m_database);
+    del.prepare(QStringLiteral("DELETE FROM pending_actions WHERE account_id=:a AND remote_id=:r AND kind=:k"));
+    del.bindValue(QStringLiteral(":a"), accountId);
+    del.bindValue(QStringLiteral(":r"), remoteId);
+    del.bindValue(QStringLiteral(":k"), kind);
+    del.exec();
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "INSERT INTO pending_actions (account_id, remote_id, kind, value, attempts) VALUES (:a, :r, :k, :v, 0)"));
+    query.bindValue(QStringLiteral(":a"), accountId);
+    query.bindValue(QStringLiteral(":r"), remoteId);
+    query.bindValue(QStringLiteral(":k"), kind);
+    query.bindValue(QStringLiteral(":v"), value ? 1 : 0);
+    return query.exec();
+}
+
+QList<QVariantMap> MailStore::loadActions(const QString &accountId) const
+{
+    QList<QVariantMap> out;
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "SELECT seq, remote_id, kind, value FROM pending_actions WHERE account_id=:a ORDER BY seq LIMIT 200"));
+    query.bindValue(QStringLiteral(":a"), accountId);
+    if (query.exec()) {
+        while (query.next()) {
+            out.append({{QStringLiteral("seq"), query.value(0).toLongLong()},
+                        {QStringLiteral("remoteId"), query.value(1).toString()},
+                        {QStringLiteral("kind"), query.value(2).toString()},
+                        {QStringLiteral("value"), query.value(3).toInt() != 0}});
+        }
+    }
+    return out;
+}
+
+QStringList MailStore::accountsWithActions() const
+{
+    QStringList out;
+    QSqlQuery query(m_database);
+    if (query.exec(QStringLiteral("SELECT DISTINCT account_id FROM pending_actions"))) {
+        while (query.next()) {
+            out << query.value(0).toString();
+        }
+    }
+    return out;
+}
+
+void MailStore::removeAction(qint64 seq)
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("DELETE FROM pending_actions WHERE seq=:s"));
+    query.bindValue(QStringLiteral(":s"), seq);
+    query.exec();
+}
+
+void MailStore::failAction(qint64 seq)
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("UPDATE pending_actions SET attempts=attempts+1 WHERE seq=:s"));
+    query.bindValue(QStringLiteral(":s"), seq);
+    query.exec();
+    QSqlQuery drop(m_database);
+    drop.exec(QStringLiteral("DELETE FROM pending_actions WHERE attempts >= 5"));
+}
+
 int MailStore::messageCountForAccount(const QString &accountId) const
 {
     QSqlQuery query(m_database);
@@ -769,7 +839,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 8) {
+    if (version > 9) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -1011,6 +1081,17 @@ bool MailStore::initializeSchema(QString *error)
         schema.exec(QStringLiteral(
             "CREATE TRIGGER IF NOT EXISTS message_insights_cleanup AFTER DELETE ON messages "
             "BEGIN DELETE FROM message_insights WHERE message_id = old.id; END"));
+    }
+    if (version < 9) {
+        QSqlQuery schema(m_database);
+        if (!schema.exec(QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS pending_actions ("
+                "seq INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, remote_id TEXT NOT NULL, "
+                "kind TEXT NOT NULL, value INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)"))
+            || !schema.exec(QStringLiteral("PRAGMA user_version=9"))) {
+            assignError(error, QStringLiteral("Cannot migrate pending actions"), schema.lastError());
+            return false;
+        }
     }
     return true;
 }

@@ -89,6 +89,8 @@ void DaemonServer::onReadyRead(QLocalSocket *socket)
         const QString op = msg.value(QStringLiteral("op")).toString();
         if (op == QLatin1String("syncNow")) {
             m_sync->syncNow();
+        } else if (op == QLatin1String("flushActions")) {
+            m_sync->flushActions();
         } else if (op == QLatin1String("fetchBody")) {
             m_sync->fetchFullBody(msg.value(QStringLiteral("messageId")).toString(),
                                   msg.value(QStringLiteral("accountId")).toString(),

@@ -153,6 +153,8 @@ ApplicationWindow {
                         { key: "starred", label: "Starred", icon: "☆" },
                         { key: "sent", label: "Sent", icon: "↗" },
                         { key: "drafts", label: "Drafts", icon: "▤" },
+                        { key: "archive", label: "Archive", icon: "▥" },
+                        { key: "trash", label: "Trash", icon: "✕" },
                         { key: "all", label: "All mail", icon: "▱" }
                     ]
 
@@ -750,6 +752,33 @@ ApplicationWindow {
                                     text: selected.time || ""
                                     color: muted
                                     font.pixelSize: 10
+                                }
+
+                                ToolButton {
+                                    visible: Boolean(selected.messageId)
+                                    text: "✉"
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: selected.unread ? "Mark as read" : "Mark as unread"
+                                    palette.buttonText: muted
+                                    onClicked: mailbox.toggleRead(selected.messageId)
+                                }
+
+                                ToolButton {
+                                    visible: Boolean(selected.messageId)
+                                    text: "▥"
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "Archive"
+                                    palette.buttonText: muted
+                                    onClicked: mailbox.archive(selected.messageId)
+                                }
+
+                                ToolButton {
+                                    visible: Boolean(selected.messageId)
+                                    text: "🗑"
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "Move to trash"
+                                    palette.buttonText: muted
+                                    onClicked: mailbox.moveToTrash(selected.messageId)
                                 }
 
                                 ToolButton {

@@ -246,6 +246,105 @@ void SyncManager::retryQueuedSends()
     }
 }
 
+void SyncManager::flushActions()
+{
+    if (!m_store || !m_credentialVault) {
+        return;
+    }
+    const QStringList pendingAccounts = m_store->accountsWithActions();
+    if (pendingAccounts.isEmpty()) {
+        return;
+    }
+    QList<MailAccount> accounts;
+    m_store->loadAccounts(&accounts);
+    for (const QString &accountId : pendingAccounts) {
+        if (m_activeActionAccounts.contains(accountId)) {
+            continue;
+        }
+        const auto it = std::find_if(accounts.cbegin(), accounts.cend(),
+                                     [&](const MailAccount &a) { return a.id == accountId && a.enabled; });
+        const QList<QVariantMap> rows = m_store->loadActions(accountId);
+        if (it == accounts.cend()) {
+            for (const QVariantMap &row : rows) {
+                m_store->removeAction(row.value(QStringLiteral("seq")).toLongLong());
+            }
+            continue;
+        }
+        QList<MailActionItem> items;
+        for (const QVariantMap &row : rows) {
+            items.append({row.value(QStringLiteral("seq")).toLongLong(),
+                          row.value(QStringLiteral("remoteId")).toString(),
+                          row.value(QStringLiteral("kind")).toString(),
+                          row.value(QStringLiteral("value")).toBool()});
+        }
+        if (items.isEmpty()) {
+            continue;
+        }
+        const MailAccount account = *it;
+        m_activeActionAccounts.insert(accountId);
+        const SyncCancellationToken cancellation = std::make_shared<std::atomic_bool>(false);
+        const CachedAccessToken cachedToken = m_gmailAccessTokens.value(accountId);
+        CredentialVault *vault = m_credentialVault;
+        QPointer<SyncManager> self(this);
+        const GmailSyncEndpoints gmail = m_gmailEndpoints;
+        const PurelyMailSyncEndpoints purely = m_purelyMailEndpoints;
+        m_workerPool.start(QRunnable::create(
+            [self, vault, account, items, cachedToken, gmail, purely, cancellation]() {
+                MailActionResult result;
+                QString secret;
+                bool found = false;
+                QString credentialError;
+                const bool isGmail = account.provider == MailProvider::Gmail;
+                const QString kind = isGmail ? gmailCredentialKind(account)
+                                             : CredentialVault::purelyMailPasswordKind();
+                if (!vault->load(account.id, kind, &secret, &found, &credentialError) || !found
+                    || secret.isEmpty()) {
+                    result.error = QStringLiteral("The account credential is not available in the desktop keyring.");
+                    for (const MailActionItem &item : items) {
+                        result.failed << item.seq;
+                    }
+                } else if (isGmail) {
+                    const bool cacheMatches = cachedToken.clientId
+                        == (account.oauthCredentialClientId.isEmpty()
+                                ? account.oauthClientId : account.oauthCredentialClientId);
+                    result = GmailSyncClient(gmail).applyActions(
+                        account, secret, items, cacheMatches ? cachedToken.value : QString{},
+                        cacheMatches ? cachedToken.expiresAt : QDateTime{}, cancellation);
+                } else {
+                    result = PurelyMailImapClient(purely).applyActions(account, secret, items, cancellation);
+                }
+                secret.clear();
+                if (!self) {
+                    return;
+                }
+                QMetaObject::invokeMethod(self, [self, account, result]() {
+                    if (self) {
+                        self->completeActions(account, result);
+                    }
+                }, Qt::QueuedConnection);
+            }));
+    }
+}
+
+void SyncManager::completeActions(const MailAccount &account, const MailActionResult &result)
+{
+    m_activeActionAccounts.remove(account.id);
+    if (account.provider == MailProvider::Gmail && !result.accessToken.isEmpty()) {
+        m_gmailAccessTokens.insert(account.id, CachedAccessToken{
+            account.oauthCredentialClientId.isEmpty() ? account.oauthClientId : account.oauthCredentialClientId,
+            result.accessToken, result.accessTokenExpiresAt});
+    }
+    if (m_store) {
+        for (const qint64 seq : result.done) {
+            m_store->removeAction(seq);
+        }
+        for (const qint64 seq : result.failed) {
+            m_store->failAction(seq);
+        }
+    }
+    emit actionsApplied();
+}
+
 void SyncManager::startSend(const QString &outboxId)
 {
     if (m_activeSends.contains(outboxId) || !m_store || !m_credentialVault) {
@@ -427,6 +526,7 @@ void SyncManager::pruneAccountTokens()
 void SyncManager::syncNow()
 {
     retryQueuedSends();
+    flushActions();
     if (busy()) {
         return;
     }

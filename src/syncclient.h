@@ -32,6 +32,21 @@ struct MailFullBodyResult {
     bool succeeded = false;
 };
 
+struct MailActionItem {
+    qint64 seq = 0;
+    QString remoteId;
+    QString kind; // read | star | archive | trash
+    bool value = false;
+};
+
+struct MailActionResult {
+    QList<qint64> done;   // applied (or permanently moot), to be removed from the queue
+    QList<qint64> failed; // retry later
+    QString error;
+    QString accessToken;
+    QDateTime accessTokenExpiresAt;
+};
+
 struct MailSendResult {
     SmtpResult::Outcome outcome = SmtpResult::Outcome::Temporary;
     QString error;
@@ -67,6 +82,11 @@ public:
                                           const QString &cachedAccessToken = {},
                                           const QDateTime &cachedAccessTokenExpiresAt = {},
                                           SyncCancellationToken cancellation = {}) const;
+    MailActionResult applyActions(const MailAccount &account, const QString &refreshToken,
+                                  const QList<MailActionItem> &items,
+                                  const QString &cachedAccessToken = {},
+                                  const QDateTime &cachedAccessTokenExpiresAt = {},
+                                  SyncCancellationToken cancellation = {}) const;
 
     MailSendResult send(const MailAccount &account,
                         const QString &refreshToken,
@@ -93,6 +113,9 @@ public:
                                           const QString &password,
                                           const QString &remoteId,
                                           SyncCancellationToken cancellation = {}) const;
+    MailActionResult applyActions(const MailAccount &account, const QString &password,
+                                  const QList<MailActionItem> &items,
+                                  SyncCancellationToken cancellation = {}) const;
 
 private:
     PurelyMailSyncEndpoints m_endpoints;

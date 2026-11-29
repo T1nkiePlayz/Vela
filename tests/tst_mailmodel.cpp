@@ -1234,6 +1234,54 @@ private slots:
         QCOMPARE(result.plainText, QStringLiteral("Café plain"));
     }
 
+    void actionQueueCoalescesAndPurelyMailAppliesActions()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        QVERIFY(store.enqueueAction(QStringLiteral("a"), QStringLiteral("104"), QStringLiteral("star"), true));
+        QVERIFY(store.enqueueAction(QStringLiteral("a"), QStringLiteral("104"), QStringLiteral("star"), false));
+        QVERIFY(store.enqueueAction(QStringLiteral("a"), QStringLiteral("104"), QStringLiteral("read"), true));
+        QVERIFY(store.enqueueAction(QStringLiteral("a"), QStringLiteral("106"), QStringLiteral("trash"), true));
+        const QList<QVariantMap> rows = store.loadActions(QStringLiteral("a"));
+        QCOMPARE(rows.size(), 3); // the two star toggles collapsed into the latest
+        QCOMPARE(store.accountsWithActions(), QStringList{QStringLiteral("a")});
+
+        MockImapServer server;
+        QVERIFY(server.isListening());
+        PurelyMailSyncEndpoints endpoints;
+        endpoints.imapUrl = server.url();
+        MailAccount account;
+        account.id = QStringLiteral("a");
+        account.provider = MailProvider::PurelyMail;
+        account.email = QStringLiteral("me@example.test");
+        QList<MailActionItem> items;
+        for (const QVariantMap &row : rows) {
+            items.append({row.value("seq").toLongLong(), row.value("remoteId").toString(),
+                          row.value("kind").toString(), row.value("value").toBool()});
+        }
+        MailActionResult result;
+        std::atomic_bool finished = false;
+        std::thread worker([&]() {
+            result = PurelyMailImapClient(endpoints).applyActions(account, QStringLiteral("pw"), items);
+            finished.store(true);
+        });
+        QVERIFY(waitForWorker(finished, worker));
+        QCOMPARE(result.done.size(), 3);
+        QVERIFY(result.failed.isEmpty());
+        const QString sent = QString::fromLatin1(server.commands().join('\n'));
+        QVERIFY(sent.contains(QStringLiteral("SELECT INBOX")));
+        QVERIFY(sent.contains(QStringLiteral("UID STORE 104 -FLAGS.SILENT (\\Flagged)")));
+        QVERIFY(sent.contains(QStringLiteral("UID STORE 104 +FLAGS.SILENT (\\Seen)")));
+        QVERIFY(sent.contains(QStringLiteral("UID MOVE 106 Trash")));
+        for (const qint64 seq : result.done) {
+            store.removeAction(seq);
+        }
+        QVERIFY(store.accountsWithActions().isEmpty());
+    }
+
     void inspectFlagsDeceptiveMessage()
     {
         const QByteArray raw =

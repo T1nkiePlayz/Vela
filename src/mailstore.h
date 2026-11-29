@@ -36,6 +36,12 @@ public:
     bool loadAccounts(QList<MailAccount> *accounts, QString *error = nullptr) const;
     bool saveAccount(const MailAccount &account, QString *error = nullptr);
     bool removeAccount(const QString &accountId, QString *error = nullptr);
+    // Durable queue of provider-side changes (read/star/archive/trash); latest per (message, kind) wins.
+    bool enqueueAction(const QString &accountId, const QString &remoteId, const QString &kind, bool value);
+    QList<QVariantMap> loadActions(const QString &accountId) const;
+    QStringList accountsWithActions() const;
+    void removeAction(qint64 seq);
+    void failAction(qint64 seq); // counts an attempt; drops the action after the 5th
     int messageCountForAccount(const QString &accountId) const;
     bool hasMessage(const QString &messageId) const;
     bool loadSyncState(const QString &accountId, MailSyncState *state, QString *error = nullptr) const;

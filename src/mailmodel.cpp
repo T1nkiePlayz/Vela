@@ -331,6 +331,7 @@ void MailModel::openMessage(const QString &id)
         if (visibleIndex >= 0) {
             emit dataChanged(this->index(visibleIndex), this->index(visibleIndex), {UnreadRole});
         }
+        queueAction(message, QStringLiteral("read"), true);
         emit unreadCountChanged();
     }
     selectMessage(id);
@@ -383,6 +384,66 @@ void MailModel::completeFullBodyFetch(const QString &messageId,
     }
 }
 
+void MailModel::queueAction(const Message &message, const QString &kind, bool value)
+{
+    if (!m_store || message.accountId.isEmpty() || message.remoteId.isEmpty()) {
+        return; // local-only message
+    }
+    if (m_store->enqueueAction(message.accountId, message.remoteId, kind, value)) {
+        emit actionQueued();
+    }
+}
+
+void MailModel::toggleRead(const QString &id)
+{
+    const int index = indexForId(id);
+    if (index < 0) {
+        return;
+    }
+    Message &message = m_messages[index];
+    message.unread = !message.unread;
+    if (!persistMessage(index)) {
+        message.unread = !message.unread;
+        return;
+    }
+    queueAction(message, QStringLiteral("read"), !message.unread);
+    rebuildVisibleRows();
+    emit selectedMessageChanged();
+    emit unreadCountChanged();
+}
+
+void MailModel::moveToFolder(const QString &id, const QString &folder, const QString &kind)
+{
+    const int index = indexForId(id);
+    if (index < 0) {
+        return;
+    }
+    Message &message = m_messages[index];
+    const QString previous = message.folder;
+    message.folder = folder;
+    if (!persistMessage(index)) {
+        message.folder = previous;
+        return;
+    }
+    queueAction(message, kind, true);
+    if (m_selectedId == id) {
+        m_selectedId.clear();
+    }
+    rebuildVisibleRows();
+    emit selectedMessageChanged();
+    emit unreadCountChanged();
+}
+
+void MailModel::archive(const QString &id)
+{
+    moveToFolder(id, QStringLiteral("archive"), QStringLiteral("archive"));
+}
+
+void MailModel::moveToTrash(const QString &id)
+{
+    moveToFolder(id, QStringLiteral("trash"), QStringLiteral("trash"));
+}
+
 void MailModel::toggleStar(const QString &id)
 {
     const int index = indexForId(id);
@@ -395,6 +456,7 @@ void MailModel::toggleStar(const QString &id)
         m_messages[index].starred = !m_messages.at(index).starred;
         return;
     }
+    queueAction(m_messages.at(index), QStringLiteral("star"), m_messages.at(index).starred);
     const int visibleIndex = m_visibleRows.indexOf(index);
     if (visibleIndex >= 0) {
         emit dataChanged(this->index(visibleIndex), this->index(visibleIndex), {StarredRole});

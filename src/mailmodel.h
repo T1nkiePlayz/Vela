@@ -56,6 +56,9 @@ public:
                                const QString &error,
                                const QString &insights = {});
     Q_INVOKABLE void toggleStar(const QString &id);
+    Q_INVOKABLE void toggleRead(const QString &id);
+    Q_INVOKABLE void archive(const QString &id);
+    Q_INVOKABLE void moveToTrash(const QString &id);
     Q_INVOKABLE void sendMessage(const QString &to, const QString &subject, const QString &body);
     Q_INVOKABLE void reload();
 
@@ -66,6 +69,7 @@ signals:
     void unreadCountChanged();
     void visibleCountChanged();
     void storageError(const QString &message);
+    void actionQueued();
     void fullBodyRequested(const QString &messageId,
                            const QString &accountId,
                            const QString &remoteId);
@@ -100,6 +104,8 @@ private:
     Message fromVariantMap(const QVariantMap &message) const;
     void requestFullBody(const QString &id);
     bool persistMessage(int index);
+    void queueAction(const Message &message, const QString &kind, bool value);
+    void moveToFolder(const QString &id, const QString &folder, const QString &kind);
 
     MailStore *m_store = nullptr;
     QVector<Message> m_messages;

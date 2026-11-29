@@ -93,6 +93,11 @@ void DaemonLink::sendMail(const QString &accountId, const QString &from, const Q
           {QStringLiteral("body"), body}});
 }
 
+void DaemonLink::flushActions()
+{
+    send({{QStringLiteral("op"), QStringLiteral("flushActions")}});
+}
+
 void DaemonLink::fetchFullBody(const QString &messageId, const QString &accountId,
                                const QString &remoteId)
 {

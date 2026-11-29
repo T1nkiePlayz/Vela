@@ -22,6 +22,7 @@ public:
     bool busy() const { return m_busy; }
 
     Q_INVOKABLE void syncNow();
+    void flushActions();
     void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
     void cancelAccountSync(const QString &accountId) override;
     void pruneAccountTokens();

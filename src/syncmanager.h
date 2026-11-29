@@ -42,6 +42,8 @@ public:
     // Returns the outbox id, or an empty string with *error set.
     QString sendMessage(const QVariantMap &draft, QString *error);
     void retryQueuedSends();
+    // Pushes queued read/star/archive/trash changes to the providers.
+    void flushActions();
 
 signals:
     void statusChanged();
@@ -49,10 +51,12 @@ signals:
     void sendStateChanged(const QString &outboxId, const QString &state, const QString &error);
     // Emitted once per sync batch for unread messages never seen before (never on an account's first sync).
     void newMailArrived(const QString &title, const QString &body, int count);
+    void actionsApplied();
     void fullBodyFetched(const QString &messageId, const QString &plainText, const QString &error,
                          const QString &insights = {});
 
 private:
+    void completeActions(const MailAccount &account, const MailActionResult &result);
     struct CachedAccessToken {
         QString clientId;
         QString value;
@@ -81,6 +85,7 @@ private:
     QThreadPool m_workerPool;
     QSet<QString> m_activeAccounts;
     QSet<QString> m_activeSends;
+    QSet<QString> m_activeActionAccounts;
     QHash<QString, SyncCancellationToken> m_cancellationTokens;
     QHash<QString, ActiveBodyRequest> m_activeBodyRequests;
     QHash<QString, CachedAccessToken> m_gmailAccessTokens;

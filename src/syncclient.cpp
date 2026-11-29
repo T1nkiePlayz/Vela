@@ -1226,3 +1226,182 @@ MailFullBodyResult PurelyMailImapClient::fetchPlainTextBody(const MailAccount &a
     result.succeeded = true;
     return result;
 }
+
+MailActionResult GmailSyncClient::applyActions(const MailAccount &account,
+                                               const QString &refreshToken,
+                                               const QList<MailActionItem> &items,
+                                               const QString &cachedAccessToken,
+                                               const QDateTime &cachedAccessTokenExpiresAt,
+                                               SyncCancellationToken cancellation) const
+{
+    MailActionResult result;
+    result.accessToken = cachedAccessToken;
+    result.accessTokenExpiresAt = cachedAccessTokenExpiresAt;
+    auto failAll = [&](const QString &error) {
+        result.error = error;
+        for (const MailActionItem &item : items) {
+            result.failed << item.seq;
+        }
+        return result;
+    };
+    QString validation;
+    if (!validAccount(account, MailProvider::Gmail, refreshToken, &validation)) {
+        return failAll(validation);
+    }
+    if (!isSafeHttpEndpoint(m_endpoints.tokenUrl) || !isSafeHttpEndpoint(m_endpoints.apiBaseUrl)) {
+        return failAll(QStringLiteral("Gmail endpoints must use HTTPS except for loopback test endpoints."));
+    }
+    initializeCurl();
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        return failAll(QStringLiteral("Cannot initialize the Gmail network client."));
+    }
+    RequestBudget budget;
+    auto refresh = [&]() -> bool {
+        QUrlQuery form;
+        form.addQueryItem(QStringLiteral("client_id"), account.oauthClientId);
+        form.addQueryItem(QStringLiteral("refresh_token"), refreshToken);
+        form.addQueryItem(QStringLiteral("grant_type"), QStringLiteral("refresh_token"));
+        const TransferResult r = performHttp(curl, m_endpoints.tokenUrl, QByteArrayLiteral("POST"),
+                                             form.query(QUrl::FullyEncoded).toUtf8(), {}, &budget,
+                                             cancellation);
+        const QJsonObject object = QJsonDocument::fromJson(r.body).object();
+        result.accessToken = object.value(QStringLiteral("access_token")).toString();
+        if (!r.succeeded || result.accessToken.isEmpty()) {
+            result.error = QStringLiteral("Gmail token refresh failed: %1").arg(r.error);
+            return false;
+        }
+        const int expiresIn = object.value(QStringLiteral("expires_in")).toInt();
+        result.accessTokenExpiresAt = expiresIn > 0
+            ? QDateTime::currentDateTimeUtc().addSecs(expiresIn) : QDateTime{};
+        return true;
+    };
+    if (result.accessToken.isEmpty() || !result.accessTokenExpiresAt.isValid()
+        || result.accessTokenExpiresAt <= QDateTime::currentDateTimeUtc().addSecs(60)) {
+        if (!refresh()) {
+            curl_easy_cleanup(curl);
+            return failAll(result.error);
+        }
+    }
+    for (const MailActionItem &item : items) {
+        QJsonArray add;
+        QJsonArray remove;
+        bool trash = false;
+        if (item.kind == QLatin1String("read")) {
+            (item.value ? remove : add).append(QStringLiteral("UNREAD"));
+        } else if (item.kind == QLatin1String("star")) {
+            (item.value ? add : remove).append(QStringLiteral("STARRED"));
+        } else if (item.kind == QLatin1String("archive")) {
+            remove.append(QStringLiteral("INBOX"));
+        } else if (item.kind == QLatin1String("trash")) {
+            trash = true;
+        } else {
+            result.done << item.seq; // unknown kind: drop it
+            continue;
+        }
+        const QByteArray id = QUrl::toPercentEncoding(item.remoteId);
+        const QUrl url = apiUrl(m_endpoints.apiBaseUrl,
+                                QStringLiteral("/users/me/messages/%1/%2")
+                                    .arg(QString::fromLatin1(id),
+                                         trash ? QStringLiteral("trash") : QStringLiteral("modify")));
+        const QByteArray body = trash
+            ? QByteArrayLiteral("{}")
+            : QJsonDocument(QJsonObject{{QStringLiteral("addLabelIds"), add},
+                                        {QStringLiteral("removeLabelIds"), remove}})
+                  .toJson(QJsonDocument::Compact);
+        auto post = [&]() {
+            return performHttp(curl, url, QByteArrayLiteral("POST"), body, result.accessToken.toUtf8(),
+                               &budget, cancellation, kMaximumResponseBytes,
+                               "Content-Type: application/json");
+        };
+        TransferResult response = post();
+        if (response.status == 401 && refresh()) {
+            response = post();
+        }
+        if (response.succeeded || response.status == 404) {
+            result.done << item.seq; // 404: the message is already gone
+        } else {
+            result.failed << item.seq;
+            result.error = response.error;
+            if (response.status == 0 || response.status == 429 || response.status >= 500) {
+                break; // transport trouble: stop and retry the rest next time
+            }
+        }
+    }
+    curl_easy_cleanup(curl);
+    for (const MailActionItem &item : items) {
+        if (!result.done.contains(item.seq) && !result.failed.contains(item.seq)) {
+            result.failed << item.seq;
+        }
+    }
+    return result;
+}
+
+MailActionResult PurelyMailImapClient::applyActions(const MailAccount &account,
+                                                    const QString &password,
+                                                    const QList<MailActionItem> &items,
+                                                    SyncCancellationToken cancellation) const
+{
+    MailActionResult result;
+    auto failAll = [&](const QString &error) {
+        result.error = error;
+        for (const MailActionItem &item : items) {
+            result.failed << item.seq;
+        }
+        return result;
+    };
+    QString validation;
+    if (!validAccount(account, MailProvider::PurelyMail, password, &validation)) {
+        return failAll(validation);
+    }
+    if (!isSafeImapEndpoint(m_endpoints.imapUrl)) {
+        return failAll(QStringLiteral("PurelyMail IMAP must use TLS; plaintext IMAP is allowed only on loopback."));
+    }
+    QList<QByteArray> commands{QByteArrayLiteral("SELECT INBOX")};
+    for (const MailActionItem &item : items) {
+        bool ok = false;
+        const quint64 uid = item.remoteId.toULongLong(&ok);
+        const QByteArray u = QByteArray::number(uid);
+        QByteArray command;
+        if (!ok || uid == 0) {
+            command = QByteArrayLiteral("NOOP");
+        } else if (item.kind == QLatin1String("read")) {
+            command = "UID STORE " + u + (item.value ? " +FLAGS.SILENT (\\Seen)" : " -FLAGS.SILENT (\\Seen)");
+        } else if (item.kind == QLatin1String("star")) {
+            command = "UID STORE " + u + (item.value ? " +FLAGS.SILENT (\\Flagged)" : " -FLAGS.SILENT (\\Flagged)");
+        } else if (item.kind == QLatin1String("archive")) {
+            command = "UID MOVE " + u + " Archive";
+        } else if (item.kind == QLatin1String("trash")) {
+            command = "UID MOVE " + u + " Trash";
+        } else {
+            command = QByteArrayLiteral("NOOP");
+        }
+        commands << command;
+    }
+    ImapConnection imap(kMaximumJobDurationMs, cancellation);
+    QString error;
+    if (!imap.open(m_endpoints.imapUrl, &error)) {
+        return failAll(error);
+    }
+    const QList<ImapConnection::Reply> replies = imap.login(account.email, password, commands);
+    imap.logout();
+    if (replies.isEmpty() || !replies.first().ok) {
+        return failAll(replies.isEmpty() || replies.first().error.isEmpty()
+                           ? QStringLiteral("PurelyMail rejected the IMAP login.") : replies.first().error);
+    }
+    if (replies.size() < 2 || !replies.at(1).ok) {
+        return failAll(QStringLiteral("PurelyMail could not select the inbox."));
+    }
+    for (qsizetype i = 0; i < items.size(); ++i) {
+        const qsizetype r = i + 2;
+        if (r < replies.size() && replies.at(r).ok) {
+            result.done << items.at(i).seq;
+        } else {
+            result.failed << items.at(i).seq;
+            if (r < replies.size()) {
+                result.error = QString::fromUtf8(replies.at(r).status);
+            }
+        }
+    }
+    return result;
+}
