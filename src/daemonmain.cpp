@@ -86,8 +86,8 @@ int main(int argc, char *argv[])
     sync.setReconciliationIntervalMs(QSettings().value(QStringLiteral("sync/intervalSeconds"), 60).toInt() * 1000);
     Notifier notifier;
     QObject::connect(&sync, &SyncManager::newMailArrived, &notifier,
-                     [&notifier](const QString &title, const QString &body, int) {
-                         notifier.notifyNewMail(title, body);
+                     [&notifier](const QString &title, const QString &body, int, const QString &id) {
+                         notifier.notifyNewMail(title, body, id);
                      });
     IdleCoordinator idle(&store, &vault, PurelyMailSyncEndpoints{}.imapUrl);
     QObject::connect(&idle, &IdleCoordinator::syncRequested, &sync, &SyncManager::syncNow);
@@ -98,6 +98,7 @@ int main(int argc, char *argv[])
         std::fprintf(stderr, "%s\n", qPrintable(error));
         return 0; // already running is not a failure
     }
+    QObject::connect(&notifier, &Notifier::activated, &server, &DaemonServer::requestOpen);
     QObject::connect(&server, &DaemonServer::quitRequested, &app, &QCoreApplication::quit);
     return app.exec();
 }

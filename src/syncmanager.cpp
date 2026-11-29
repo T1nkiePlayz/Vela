@@ -651,7 +651,7 @@ void SyncManager::startSend(const QString &outboxId)
                     // File a server-side Sent copy; failure only means the local copy stays local.
                     PurelyMailSyncEndpoints imapOnly = purely;
                     PurelyMailImapClient(imapOnly).appendMessage(
-                        account, secret, QStringLiteral("Sent"), rfc822, cancellation);
+                        account, secret, QStringLiteral("sent"), rfc822, cancellation);
                 }
             }
             secret.clear();
@@ -919,6 +919,7 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
     QString error;
     // Never notify on an account's first sync: that is history, not new mail.
     QStringList fresh;
+    QString freshId;
     // Rules run once, on messages this device has never seen, before they are saved.
     struct RuleAction { QString remoteId; QString kind; bool value; };
     QList<RuleAction> ruleActions;
@@ -926,7 +927,7 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
         const QVariantList rules = RuleBook::load();
         if (!rules.isEmpty()) {
             for (QVariantMap &m : batch.messages) {
-                if (m.value(QStringLiteral("messageFolder")).toString() == QLatin1String("sent")
+                if (m.value(QStringLiteral("messageFolder")).toString() != QLatin1String("inbox")
                     || m_store->hasMessage(m.value(QStringLiteral("messageId")).toString())) {
                     continue;
                 }
@@ -951,7 +952,11 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
     if (batch.succeeded && m_store && m_store->messageCountForAccount(account.id) > 0) {
         for (const QVariantMap &m : batch.messages) {
             if (m.value(QStringLiteral("unread")).toBool()
+                && m.value(QStringLiteral("messageFolder")).toString() == QLatin1String("inbox")
                 && !m_store->hasMessage(m.value(QStringLiteral("messageId")).toString())) {
+                if (freshId.isEmpty()) {
+                    freshId = m.value(QStringLiteral("messageId")).toString();
+                }
                 fresh << m.value(QStringLiteral("sender")).toString() + QStringLiteral(": ")
                              + m.value(QStringLiteral("subject")).toString();
             }
@@ -976,6 +981,21 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
             removedCount += m_store->pruneInboxMissing(account.id, batch.serverUids);
         }
         if (account.provider == MailProvider::PurelyMail) {
+            for (auto it = batch.folderServerIds.cbegin(); it != batch.folderServerIds.cend(); ++it) {
+                removedCount += m_store->pruneFolderMissing(account.id, it.key(), it.value());
+            }
+            QMap<QString, QList<QPair<QString, QString>>> moved;
+            for (const QVariantMap &m : batch.messages) {
+                const QString folder = m.value(QStringLiteral("messageFolder")).toString();
+                if (folder == QLatin1String("archive") || folder == QLatin1String("trash")
+                    || folder == QLatin1String("junk")) {
+                    moved[folder].append({m.value(QStringLiteral("subject")).toString(),
+                                          m.value(QStringLiteral("address")).toString()});
+                }
+            }
+            for (auto it = moved.cbegin(); it != moved.cend(); ++it) {
+                removedCount += m_store->dropMovedCopies(account.id, it.key(), it.value());
+            }
             QStringList sentSubjects;
             for (const QVariantMap &m : batch.messages) {
                 if (m.value(QStringLiteral("messageFolder")).toString() == QLatin1String("sent")) {
@@ -1003,7 +1023,7 @@ void SyncManager::completeAccountSync(const MailAccount &account, const MailSync
             emit newMailArrived(fresh.size() == 1 ? fresh.first()
                                                   : tr("%1 new messages").arg(fresh.size()),
                                 fresh.size() == 1 ? account.email : fresh.mid(0, 3).join(u'\n'),
-                                int(fresh.size()));
+                                int(fresh.size()), freshId);
         }
         if (!batch.messages.isEmpty()) {
             emit messagesUpdated();

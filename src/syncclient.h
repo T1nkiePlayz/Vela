@@ -24,6 +24,8 @@ struct MailSyncBatch {
     QStringList removedRemoteIds;   // deleted on the server (Gmail history)
     QSet<QString> serverUids;       // every UID currently in the IMAP inbox
     bool hasServerUids = false;
+    // IMAP non-inbox folders: remote-id prefix (S/A/T/J) -> every id currently on the server.
+    QMap<QString, QSet<QString>> folderServerIds;
     QList<QVariantMap> contacts;    // {address, name} from Google People
     bool contactsFetched = false;
 };

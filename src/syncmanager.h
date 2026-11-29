@@ -58,7 +58,8 @@ signals:
     void messagesUpdated();
     void sendStateChanged(const QString &outboxId, const QString &state, const QString &error);
     // Emitted once per sync batch for unread messages never seen before (never on an account's first sync).
-    void newMailArrived(const QString &title, const QString &body, int count);
+    void newMailArrived(const QString &title, const QString &body, int count,
+                        const QString &messageId = {});
     void actionsApplied();
     void attachmentSaved(const QString &messageId, const QString &attachmentId,
                          const QString &path, const QString &error);

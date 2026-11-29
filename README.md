@@ -31,7 +31,7 @@ against live accounts at scale.
   deletes, trashing and archiving. The check interval is configurable.
   Opening the app syncs immediately.
 - **Reading:** search, folders (Inbox, Starred, Sent, Drafts, All, Archive,
-  Trash, Snoozed), on-demand full bodies, attachments, and HTML mail shown
+  Trash, Junk, Snoozed), on-demand full bodies, attachments, and HTML mail shown
   through a sanitising renderer in a separate sandboxed process (`velarender`).
   Remote images and styles are blocked unless you trust the sender's domain.
   Message insights flag SPF/DKIM/DMARC results, Reply-To mismatch, deceptive
@@ -44,10 +44,12 @@ against live accounts at scale.
   conversation, including your sent replies, and collapses quoted history.
   Archive and trash act on the whole conversation.
 - **Triage:** snooze (hide until a time, local only), one-click or web
-  unsubscribe, mute sender, and a rules engine (from, subject, etc. to
-  archive, trash, mark read or star).
+  unsubscribe, mute sender, and a rules engine (several conditions per rule,
+  matched with all/any on from, subject, body preview or anything, using
+  contains/not/is/starts, to archive, trash, mark read or star).
 - **Background:** desktop notifications for new unseen mail from the daemon
-  and an optional systemd user unit (`veladaemon --install-autostart`).
+  (clicking one opens that message), a system tray icon with an unread badge
+  (optional close-to-tray) and an optional systemd user unit (`veladaemon --install-autostart`).
 - **Appearance:** system, light and Catppuccin Mocha themes.
 
 The first launch includes synthetic demo messages; adding an account removes
@@ -57,25 +59,29 @@ but keeps cached messages.
 ## Known limitations
 
 - Nothing has been verified against live providers beyond mock-server tests.
-- PurelyMail syncs the Inbox and a folder named `Sent` (sent mail is also
-  appended there over IMAP; a mailbox with a different name is skipped).
-  Drafts are local only and reopened drafts restore plain text.
-- Rules match headers and preview only, are not retroactive, and have one
-  condition and one action each.
+- PurelyMail pulls the Inbox, Sent, Archive, Trash and Junk (newest 100 per
+  folder). Folder names come from IMAP LIST special-use attributes, then
+  common names (Sent Items, Deleted Items, Spam...). Sent mail is also
+  appended to Sent over IMAP. A changed UIDVALIDITY drops that folder's cached
+  copy and re-pulls it. Gmail does not pull Junk/Spam yet. Drafts are local
+  only and reopened drafts restore plain text.
+- Rules match headers and preview only, are not retroactive and apply to new
+  Inbox mail (max 8 conditions per rule).
 - Snooze and the scheduled-send list are not synced or shown across restarts
   in the UI. Mute works per sender.
 - Google Contacts needs a Gmail account re-authorized for the contacts scope
   and the People API enabled in your own Cloud project. `contacts/google` in
   QSettings turns it off; there is no UI toggle.
 - Conversations are grouped by subject, not by Message-ID/References headers.
-- No tray icon, notification click-to-open, cache purge controls or
-  packaging. The local SQLite cache is not encrypted.
+- The tray needs a StatusNotifier host (KDE, or a GNOME extension) and
+  close-to-tray keeps the UI process resident; the daemon syncs regardless.
+  No cache purge controls or packaging. The local SQLite cache is not encrypted.
 
 ## Background sync process
 
 Sync runs in `veladaemon`, a small headless process the app starts on demand.
-It keeps syncing after the window closes; there is no tray or Quit control
-for it yet, so stop it with `pkill veladaemon`.
+It keeps syncing after the window closes; the tray menu's Quit stops the UI
+only, so stop the daemon with `pkill veladaemon`.
 
 ## Screenshots
 
@@ -127,7 +133,7 @@ the Gmail modify and contacts (read-only) scopes; on-demand message reading cach
 bodies in the local database. Connecting Gmail also requires a desktop OAuth
 client ID and an available Secret Service implementation.
 
-Sync is limited to the Inbox (plus Gmail Sent). Composed mail is sent through
+Sync covers the Inbox (plus Gmail Sent, and PurelyMail Sent/Archive/Trash/Junk). Composed mail is sent through
 your provider's SMTP or Gmail API. Removing an account preserves its cached
 messages. There is no
 retention or purge control yet, so review the local data locations above

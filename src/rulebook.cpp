@@ -7,7 +7,8 @@
 
 namespace {
 const auto kKey = QStringLiteral("rules/json");
-const QStringList kFields = {QStringLiteral("from"), QStringLiteral("subject"), QStringLiteral("any")};
+const QStringList kFields = {QStringLiteral("from"), QStringLiteral("subject"), QStringLiteral("body"),
+                             QStringLiteral("any")};
 const QStringList kActions = {QStringLiteral("read"), QStringLiteral("star"), QStringLiteral("archive"),
                               QStringLiteral("trash")};
 }
@@ -25,10 +26,8 @@ QVariantList RuleBook::load()
     const QJsonArray array = QJsonDocument::fromJson(settings.value(kKey).toByteArray()).array();
     QVariantList out;
     for (const QJsonValue &v : array) {
-        const QVariantMap rule = v.toObject().toVariantMap();
-        if (kFields.contains(rule.value(QStringLiteral("field")).toString())
-            && kActions.contains(rule.value(QStringLiteral("action")).toString())
-            && !rule.value(QStringLiteral("text")).toString().isEmpty()) {
+        const QVariantMap rule = normalize(v.toObject().toVariantMap());
+        if (!rule.isEmpty()) {
             out.append(rule);
         }
     }
@@ -48,19 +47,84 @@ void RuleBook::save() const
 
 bool RuleBook::add(const QString &name, const QString &field, const QString &text, const QString &action)
 {
-    const QString trimmed = text.trimmed();
-    if (trimmed.isEmpty() || !kFields.contains(field) || !kActions.contains(action)
-        || m_rules.size() >= 100) {
+    return addRule(name, QStringLiteral("all"),
+                   {QVariantMap{{QStringLiteral("field"), field}, {QStringLiteral("op"), QStringLiteral("contains")},
+                                {QStringLiteral("text"), text}}},
+                   {action});
+}
+
+bool RuleBook::addRule(const QString &name, const QString &match, const QVariantList &conditions,
+                       const QStringList &actions)
+{
+    if (m_rules.size() >= 100) {
         return false;
     }
-    m_rules.append(QVariantMap{{QStringLiteral("name"), name.trimmed().isEmpty() ? trimmed : name.trimmed()},
-                               {QStringLiteral("enabled"), true},
-                               {QStringLiteral("field"), field},
-                               {QStringLiteral("text"), trimmed},
-                               {QStringLiteral("action"), action}});
+    QVariantMap rule{{QStringLiteral("name"), name.trimmed()},
+                     {QStringLiteral("enabled"), true},
+                     {QStringLiteral("match"), match},
+                     {QStringLiteral("conditions"), conditions},
+                     {QStringLiteral("actions"), actions}};
+    rule = normalize(rule);
+    if (rule.isEmpty()) {
+        return false;
+    }
+    m_rules.append(rule);
     save();
     emit changed();
     return true;
+}
+
+QVariantMap RuleBook::normalize(const QVariantMap &input)
+{
+    static const QStringList ops = {QStringLiteral("contains"), QStringLiteral("not"), QStringLiteral("is"),
+                                    QStringLiteral("starts")};
+    QVariantList rawConditions = input.value(QStringLiteral("conditions")).toList();
+    QStringList rawActions = input.value(QStringLiteral("actions")).toStringList();
+    if (rawConditions.isEmpty()) { // legacy single-condition shape
+        rawConditions = {QVariantMap{{QStringLiteral("field"), input.value(QStringLiteral("field"))},
+                                     {QStringLiteral("text"), input.value(QStringLiteral("text"))}}};
+    }
+    if (rawActions.isEmpty() && !input.value(QStringLiteral("action")).toString().isEmpty()) {
+        rawActions = {input.value(QStringLiteral("action")).toString()};
+    }
+    QVariantList conditions;
+    for (const QVariant &v : rawConditions) {
+        const QVariantMap c = v.toMap();
+        const QString field = c.value(QStringLiteral("field")).toString();
+        QString op = c.value(QStringLiteral("op")).toString();
+        const QString text = c.value(QStringLiteral("text")).toString().trimmed();
+        if (!kFields.contains(field) || text.isEmpty()) {
+            return {};
+        }
+        if (!ops.contains(op)) {
+            op = QStringLiteral("contains");
+        }
+        conditions.append(QVariantMap{{QStringLiteral("field"), field}, {QStringLiteral("op"), op},
+                                      {QStringLiteral("text"), text}});
+    }
+    QStringList actions;
+    for (const QString &a : std::as_const(rawActions)) {
+        if (!kActions.contains(a)) {
+            return {};
+        }
+        if (!actions.contains(a)) {
+            actions << a;
+        }
+    }
+    if (conditions.isEmpty() || conditions.size() > 8 || actions.isEmpty()) {
+        return {};
+    }
+    const QVariantMap first = conditions.first().toMap();
+    QString name = input.value(QStringLiteral("name")).toString().trimmed();
+    if (name.isEmpty()) {
+        name = first.value(QStringLiteral("text")).toString();
+    }
+    return {{QStringLiteral("name"), name},
+            {QStringLiteral("enabled"), input.value(QStringLiteral("enabled"), true).toBool()},
+            {QStringLiteral("match"), input.value(QStringLiteral("match")).toString() == QLatin1String("any")
+                                           ? QStringLiteral("any") : QStringLiteral("all")},
+            {QStringLiteral("conditions"), conditions},
+            {QStringLiteral("actions"), actions}};
 }
 
 void RuleBook::remove(int index)
@@ -85,37 +149,80 @@ void RuleBook::setEnabled(int index, bool enabled)
     emit changed();
 }
 
-RuleBook::Outcome RuleBook::evaluate(const QVariantList &rules, const QVariantMap &message)
+namespace {
+bool textMatches(const QString &haystack, const QString &op, const QString &needle)
 {
-    Outcome out;
+    if (op == QLatin1String("is")) {
+        return haystack.trimmed().compare(needle, Qt::CaseInsensitive) == 0;
+    }
+    if (op == QLatin1String("starts")) {
+        return haystack.trimmed().startsWith(needle, Qt::CaseInsensitive);
+    }
+    return haystack.contains(needle, Qt::CaseInsensitive);
+}
+
+bool conditionHolds(const QVariantMap &c, const QVariantMap &message)
+{
     const QString from = message.value(QStringLiteral("sender")).toString() + u' '
         + message.value(QStringLiteral("address")).toString();
     const QString subject = message.value(QStringLiteral("subject")).toString();
     const QString preview = message.value(QStringLiteral("preview")).toString();
+    const QString field = c.value(QStringLiteral("field")).toString();
+    const QString op = c.value(QStringLiteral("op")).toString();
+    const QString text = c.value(QStringLiteral("text")).toString();
+    const QString positiveOp = op == QLatin1String("not") ? QStringLiteral("contains") : op;
+    bool hit = false;
+    if (field == QLatin1String("from")) {
+        hit = textMatches(from, positiveOp, text);
+    } else if (field == QLatin1String("subject")) {
+        hit = textMatches(subject, positiveOp, text);
+    } else if (field == QLatin1String("body")) {
+        hit = textMatches(preview, positiveOp, text);
+    } else {
+        hit = textMatches(from, positiveOp, text) || textMatches(subject, positiveOp, text)
+            || textMatches(preview, positiveOp, text);
+    }
+    return op == QLatin1String("not") ? !hit : hit;
+}
+}
+
+RuleBook::Outcome RuleBook::evaluate(const QVariantList &rules, const QVariantMap &message)
+{
+    Outcome out;
     for (const QVariant &v : rules) {
-        const QVariantMap rule = v.toMap();
-        if (!rule.value(QStringLiteral("enabled"), true).toBool()) {
+        if (!v.toMap().value(QStringLiteral("enabled"), true).toBool()) {
             continue;
         }
-        const QString text = rule.value(QStringLiteral("text")).toString();
-        const QString field = rule.value(QStringLiteral("field")).toString();
-        const bool hit = (field == QLatin1String("from") && from.contains(text, Qt::CaseInsensitive))
-            || (field == QLatin1String("subject") && subject.contains(text, Qt::CaseInsensitive))
-            || (field == QLatin1String("any")
-                && (from.contains(text, Qt::CaseInsensitive) || subject.contains(text, Qt::CaseInsensitive)
-                    || preview.contains(text, Qt::CaseInsensitive)));
+        const QVariantMap rule = normalize(v.toMap());
+        if (rule.isEmpty()) {
+            continue;
+        }
+        const bool all = rule.value(QStringLiteral("match")).toString() != QLatin1String("any");
+        bool hit = all;
+        for (const QVariant &cv : rule.value(QStringLiteral("conditions")).toList()) {
+            const bool holds = conditionHolds(cv.toMap(), message);
+            if (all && !holds) {
+                hit = false;
+                break;
+            }
+            if (!all && holds) {
+                hit = true;
+                break;
+            }
+        }
         if (!hit) {
             continue;
         }
-        const QString action = rule.value(QStringLiteral("action")).toString();
-        if (action == QLatin1String("read")) {
-            out.markRead = true;
-        } else if (action == QLatin1String("star")) {
-            out.star = true;
-        } else if (action == QLatin1String("archive")) {
-            out.archive = true;
-        } else if (action == QLatin1String("trash")) {
-            out.trash = true;
+        for (const QString &action : rule.value(QStringLiteral("actions")).toStringList()) {
+            if (action == QLatin1String("read")) {
+                out.markRead = true;
+            } else if (action == QLatin1String("star")) {
+                out.star = true;
+            } else if (action == QLatin1String("archive")) {
+                out.archive = true;
+            } else if (action == QLatin1String("trash")) {
+                out.trash = true;
+            }
         }
     }
     if (out.trash) {

@@ -161,6 +161,8 @@ void DaemonLink::onReadyRead()
         } else if (ev == QLatin1String("sendQueued")) {
             emit mailSendStateChanged(msg.value(QStringLiteral("id")).toString(),
                                       QStringLiteral("queued"), {});
+        } else if (ev == QLatin1String("openMessage")) {
+            emit openMessageRequested(msg.value(QStringLiteral("messageId")).toString());
         } else if (ev == QLatin1String("messagesUpdated")) {
             emit messagesUpdated();
         } else if (ev == QLatin1String("attachment")) {

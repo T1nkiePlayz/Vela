@@ -401,6 +401,12 @@ public:
     }
     QList<QByteArray> commands() const { return m_commands; }
     void setHasSent(bool v) { m_hasSent = v; }
+    void setSentValidity(int v) { m_sentValidity = v; }
+    void setListReply(const QByteArray &reply) { m_listReply = reply; }
+    void addFolder(const QString &name, int validity, const QList<quint64> &uids)
+    {
+        m_extra.insert(name, qMakePair(validity, uids));
+    }
     QByteArray appended() const { return m_appended; }
     QByteArray appendMailbox() const { return m_appendMailbox; }
     void pushExists(int count)
@@ -431,14 +437,26 @@ private:
             socket->setProperty("appendTag", tag);
             m_appendMailbox = arguments.left(arguments.indexOf(' '));
             socket->write("+ go ahead\r\n");
+        } else if (command == "LIST") {
+            socket->write(m_listReply + tag + " OK list completed\r\n");
+        } else if ((command == "SELECT" || command == "EXAMINE") && m_extra.contains(unquoted(arguments))) {
+            const QString name = unquoted(arguments);
+            const auto &folder = m_extra.value(name);
+            socket->setProperty("mbox", name);
+            socket->write("* " + QByteArray::number(folder.second.size()) + " EXISTS\r\n* OK [UIDVALIDITY "
+                          + QByteArray::number(folder.first) + "] valid\r\n* OK [UIDNEXT "
+                          + QByteArray::number(folder.second.isEmpty() ? 1 : folder.second.last() + 1)
+                          + "] next\r\n" + tag + " OK selected\r\n");
         } else if ((command == "SELECT" || command == "EXAMINE") && arguments.contains("Sent")) {
             socket->setProperty("mbox", QStringLiteral("Sent"));
             if (!m_hasSent) {
                 socket->write(tag + " NO [NONEXISTENT] no such mailbox\r\n");
             } else {
-                socket->write("* 1 EXISTS\r\n* OK [UIDVALIDITY 777] valid\r\n* OK [UIDNEXT 6] next\r\n"
-                              + tag + " OK selected\r\n");
+                socket->write("* 1 EXISTS\r\n* OK [UIDVALIDITY " + QByteArray::number(m_sentValidity)
+                              + "] valid\r\n* OK [UIDNEXT 6] next\r\n" + tag + " OK selected\r\n");
             }
+        } else if ((command == "SELECT" || command == "EXAMINE") && unquoted(arguments).toUpper() != QLatin1String("INBOX")) {
+            socket->write(tag + " NO [NONEXISTENT] no such mailbox\r\n");
         } else if (command == "SELECT" || command == "EXAMINE") {
             socket->setProperty("mbox", QStringLiteral("INBOX"));
             const QByteArray uidNext = QByteArray::number(m_uidNext);
@@ -454,6 +472,23 @@ private:
             socket->write("* 1 FETCH (UID " + arguments.split(' ').value(1) + " BODY[]<0> {"
                           + QByteArray::number(message.size()) + "}\r\n" + message + ")\r\n"
                           + tag + " OK fetch completed\r\n");
+        } else if (command == "UID" && arguments.toUpper().startsWith("FETCH")
+                   && m_extra.contains(socket->property("mbox").toString())) {
+            const QString name = socket->property("mbox").toString();
+            QByteArray out;
+            int index = 0;
+            for (const quint64 uidValue : m_extra.value(name).second) {
+                ++index;
+                const QByteArray uid = QByteArray::number(uidValue);
+                const QByteArray header = "From: Folder Sender <folder@example.test>\r\nSubject: " + name.toUtf8()
+                    + " fixture " + uid + "\r\nDate: Thu, 09 Oct 2025 08:53:20 +0000\r\n\r\n";
+                const QByteArray body = "Folder body " + uid;
+                out += "* " + QByteArray::number(index) + " FETCH (UID " + uid
+                       + " FLAGS () BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {"
+                       + QByteArray::number(header.size()) + "}\r\n" + header
+                       + " BODY[TEXT]<0> {" + QByteArray::number(body.size()) + "}\r\n" + body + ")\r\n";
+            }
+            socket->write(out + tag + " OK fetch completed\r\n");
         } else if (command == "UID" && arguments.toUpper().startsWith("FETCH")
                    && socket->property("mbox").toString() == QLatin1String("Sent")) {
             const QByteArray header = "From: Me <me@example.test>\r\nTo: Rita Recipient <rita@example.test>\r\n"
@@ -487,7 +522,17 @@ private:
             }
             socket->write(out + tag + " OK fetch completed\r\n");
         } else if (command == "UID" && arguments.toUpper().startsWith("SEARCH")) {
-            socket->write("* SEARCH 100 101 104 106\r\n" + tag + " OK search completed\r\n");
+            const QString mbox = socket->property("mbox").toString();
+            QByteArray ids = "100 101 104 106";
+            if (m_extra.contains(mbox)) {
+                ids.clear();
+                for (const quint64 uid : m_extra.value(mbox).second) {
+                    ids += (ids.isEmpty() ? "" : " ") + QByteArray::number(uid);
+                }
+            } else if (mbox == QLatin1String("Sent")) {
+                ids = "5";
+            }
+            socket->write("* SEARCH " + ids + "\r\n" + tag + " OK search completed\r\n");
         } else if (command == "IDLE") {
             m_idleSocket = socket;
             m_idleTag = tag;
@@ -504,10 +549,22 @@ private:
         socket->flush();
     }
 
+    static QString unquoted(const QByteArray &arguments)
+    {
+        QString name = QString::fromUtf8(arguments.trimmed());
+        if (name.startsWith(QLatin1Char('"')) && name.endsWith(QLatin1Char('"')) && name.size() >= 2) {
+            name = name.mid(1, name.size() - 2);
+        }
+        return name;
+    }
+
     QTcpServer m_server;
     QList<QByteArray> m_commands;
     quint64 m_uidNext = 106;
     bool m_hasSent = false;
+    int m_sentValidity = 777;
+    QByteArray m_listReply;
+    QMap<QString, QPair<int, QList<quint64>>> m_extra;
     QByteArray m_appended;
     QByteArray m_appendMailbox;
 };
@@ -705,6 +762,39 @@ private slots:
         const RuleBook::Outcome miss = RuleBook::evaluate(
             rules, {{"sender", "Ann"}, {"address", "ann@x.example"}, {"subject", "hi"}, {"preview", ""}});
         QVERIFY(!miss.any());
+    }
+
+    void rulesSupportMultipleConditionsAndActions()
+    {
+        const QVariantMap msg{{"sender", "Shop"}, {"address", "news@shop.example"},
+                              {"subject", "Weekly Invoice"}, {"preview", "total due"}};
+        auto cond = [](const char *f, const char *op, const char *t) {
+            return QVariantMap{{"field", f}, {"op", op}, {"text", t}};
+        };
+        // ALL: both must hold; two actions fire.
+        QVariantList rules = {QVariantMap{{"match", "all"},
+                                          {"conditions", QVariantList{cond("from", "contains", "shop"),
+                                                                      cond("subject", "starts", "weekly")}},
+                                          {"actions", QStringList{"read", "star"}}}};
+        RuleBook::Outcome o = RuleBook::evaluate(rules, msg);
+        QVERIFY(o.markRead && o.star && !o.archive);
+        // ALL fails when one condition is negated and violated.
+        rules = {QVariantMap{{"match", "all"},
+                             {"conditions", QVariantList{cond("from", "contains", "shop"),
+                                                         cond("body", "not", "total")}},
+                             {"actions", QStringList{"trash"}}}};
+        QVERIFY(!RuleBook::evaluate(rules, msg).any());
+        // ANY: one is enough; "is" is exact.
+        rules = {QVariantMap{{"match", "any"},
+                             {"conditions", QVariantList{cond("subject", "is", "weekly"),
+                                                         cond("body", "contains", "DUE")}},
+                             {"actions", QStringList{"archive"}}}};
+        QVERIFY(RuleBook::evaluate(rules, msg).archive);
+        QVERIFY(!RuleBook::evaluate({QVariantMap{{"conditions", QVariantList{cond("subject", "is", "weekly")}},
+                                                 {"actions", QStringList{"archive"}}}}, msg).any());
+        // Invalid rules never match; addRule validates.
+        QVERIFY(RuleBook::normalize({{"conditions", QVariantList{cond("bogus", "contains", "x")}},
+                                     {"actions", QStringList{"read"}}}).isEmpty());
     }
 
     void applicationPathsUseXdgRoots()
@@ -1441,8 +1531,8 @@ private slots:
         QCOMPARE(sent.value(QStringLiteral("messageFolder")).toString(), QStringLiteral("sent"));
         QCOMPARE(sent.value(QStringLiteral("address")).toString(), QStringLiteral("rita@example.test"));
         QVERIFY(!sent.value(QStringLiteral("unread")).toBool());
-        QCOMPARE(batch.state.sentCursor, QStringLiteral("5"));
-        QCOMPARE(batch.state.sentValidity, QStringLiteral("777"));
+        QCOMPARE(batch.state.folders.value(QStringLiteral("sent")).cursor, QStringLiteral("5"));
+        QCOMPARE(batch.state.folders.value(QStringLiteral("sent")).validity, QStringLiteral("777"));
 
         QString appendError = QStringLiteral("unset");
         std::atomic_bool appended = false;
@@ -1471,6 +1561,108 @@ private slots:
             {QStringLiteral("avatarColor"), QStringLiteral("#fff")}, {QStringLiteral("messageFolder"), QStringLiteral("sent")}}));
         QCOMPARE(store.dropLocalSentCopies(account.id, {QStringLiteral("Sent fixture")}), 1);
         QCOMPARE(store.dropLocalSentCopies(account.id, {QStringLiteral("Sent fixture")}), 0);
+    }
+
+    void purelyMailPullsArchiveTrashJunkWithSpecialUseNames()
+    {
+        MockImapServer server;
+        QVERIFY(server.isListening());
+        server.setListReply(
+            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n"
+            "* LIST (\\HasNoChildren \\Archive) \"/\" \"Old Stuff\"\r\n"
+            "* LIST (\\HasNoChildren \\Trash) \"/\" \"Deleted Items\"\r\n"
+            "* LIST (\\HasNoChildren \\Junk) \"/\" \"Spam Box\"\r\n");
+        server.addFolder(QStringLiteral("Old Stuff"), 11, {10});
+        server.addFolder(QStringLiteral("Deleted Items"), 12, {20, 21});
+        server.addFolder(QStringLiteral("Spam Box"), 13, {30});
+        PurelyMailSyncEndpoints endpoints;
+        endpoints.imapUrl = server.url();
+        PurelyMailImapClient client(endpoints);
+        MailAccount account;
+        account.id = QStringLiteral("folders-test");
+        account.provider = MailProvider::PurelyMail;
+        account.email = QStringLiteral("folders@example.test");
+
+        MailSyncBatch batch;
+        std::atomic_bool finished = false;
+        std::thread worker([&]() {
+            batch = client.sync(account, QStringLiteral("pw"), {});
+            finished.store(true);
+        });
+        QVERIFY(waitForWorker(finished, worker));
+        QVERIFY2(batch.succeeded, qPrintable(batch.error));
+        QMap<QString, QString> folderById;
+        QMap<QString, bool> unreadById;
+        for (const QVariantMap &m : std::as_const(batch.messages)) {
+            folderById.insert(m.value(QStringLiteral("remoteId")).toString(),
+                              m.value(QStringLiteral("messageFolder")).toString());
+            unreadById.insert(m.value(QStringLiteral("remoteId")).toString(), m.value(QStringLiteral("unread")).toBool());
+        }
+        QCOMPARE(folderById.value(QStringLiteral("A10")), QStringLiteral("archive"));
+        QCOMPARE(folderById.value(QStringLiteral("T20")), QStringLiteral("trash"));
+        QCOMPARE(folderById.value(QStringLiteral("T21")), QStringLiteral("trash"));
+        QCOMPARE(folderById.value(QStringLiteral("J30")), QStringLiteral("junk"));
+        QVERIFY(!unreadById.value(QStringLiteral("T20")));
+        QVERIFY(!unreadById.value(QStringLiteral("J30")));
+        QCOMPARE(batch.state.folders.value(QStringLiteral("trash")).validity, QStringLiteral("12"));
+        QCOMPARE(batch.state.folders.value(QStringLiteral("trash")).cursor, QStringLiteral("21"));
+        QCOMPARE(batch.state.folders.value(QStringLiteral("junk")).validity, QStringLiteral("13"));
+        QVERIFY(batch.folderServerIds.value(QStringLiteral("T")).contains(QStringLiteral("T20")));
+    }
+
+    void purelyMailUidValidityChangeResetsFolderAndStorePrunes()
+    {
+        MockImapServer server;
+        QVERIFY(server.isListening());
+        server.setHasSent(true);
+        server.setSentValidity(900);
+        PurelyMailSyncEndpoints endpoints;
+        endpoints.imapUrl = server.url();
+        PurelyMailImapClient client(endpoints);
+        MailAccount account;
+        account.id = QStringLiteral("validity-test");
+        account.provider = MailProvider::PurelyMail;
+        account.email = QStringLiteral("validity@example.test");
+
+        MailSyncState previous;
+        previous.folders.insert(QStringLiteral("sent"), FolderCursor{QStringLiteral("5"), QStringLiteral("777")});
+        MailSyncBatch batch;
+        std::atomic_bool finished = false;
+        std::thread worker([&]() {
+            batch = client.sync(account, QStringLiteral("pw"), previous);
+            finished.store(true);
+        });
+        QVERIFY(waitForWorker(finished, worker));
+        QVERIFY2(batch.succeeded, qPrintable(batch.error));
+        QVERIFY(batch.state.resetFolders.contains(QStringLiteral("sent")));
+        QCOMPARE(batch.state.folders.value(QStringLiteral("sent")).validity, QStringLiteral("900"));
+        bool sawSent = false;
+        for (const QVariantMap &m : std::as_const(batch.messages)) {
+            sawSent = sawSent || m.value(QStringLiteral("remoteId")).toString() == QLatin1String("S5");
+        }
+        QVERIFY(sawSent);
+
+        // Applying the batch drops the stale cached Sent rows before inserting the new ones.
+        QTemporaryDir directory;
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        QVERIFY2(store.saveAccount(account, &error), qPrintable(error));
+        QVariantMap stale = batch.messages.last();
+        stale.insert(QStringLiteral("remoteId"), QStringLiteral("S99"));
+        stale.insert(QStringLiteral("messageId"), QStringLiteral("purelymail:validity-test:S99"));
+        MailSyncState seed;
+        seed.folders.insert(QStringLiteral("sent"), FolderCursor{QStringLiteral("99"), QStringLiteral("777")});
+        QVERIFY2(store.applySyncBatch(account.id, {stale}, seed, &error), qPrintable(error));
+        QVERIFY2(store.applySyncBatch(account.id, batch.messages, batch.state, &error), qPrintable(error));
+        QList<QVariantMap> loaded;
+        QVERIFY(store.loadMessages(&loaded, &error));
+        for (const QVariantMap &m : std::as_const(loaded)) {
+            QVERIFY(m.value(QStringLiteral("remoteId")).toString() != QLatin1String("S99"));
+        }
+        MailSyncState reloaded;
+        QVERIFY(store.loadSyncState(account.id, &reloaded, &error));
+        QCOMPARE(reloaded.folders.value(QStringLiteral("sent")).validity, QStringLiteral("900"));
     }
 
     void purelyMailSyncUsesTlsEndpointAndIncrementalUids()
@@ -1672,7 +1864,7 @@ private slots:
         QVERIFY(sent.contains(QStringLiteral("SELECT INBOX")));
         QVERIFY(sent.contains(QStringLiteral("UID STORE 104 -FLAGS.SILENT (\\Flagged)")));
         QVERIFY(sent.contains(QStringLiteral("UID STORE 104 +FLAGS.SILENT (\\Seen)")));
-        QVERIFY(sent.contains(QStringLiteral("UID MOVE 106 Trash")));
+        QVERIFY(sent.contains(QStringLiteral("UID MOVE 106 \"Trash\"")));
         for (const qint64 seq : result.done) {
             store.removeAction(seq);
         }

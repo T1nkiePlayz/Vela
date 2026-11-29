@@ -207,7 +207,7 @@ ImapConnection::Reply ImapConnection::append(const QByteArray &mailbox, const QB
 {
     Reply reply;
     for (const char ch : mailbox) {
-        if (ch < 0x21 || ch > 0x7e || ch == '"' || ch == '\\') {
+        if (ch < 0x20 || ch > 0x7e || ch == '"' || ch == '\\') {
             reply.error = QStringLiteral("Invalid mailbox name.");
             return reply;
         }

@@ -1,3 +1,5 @@
+#include <QMutex>
+#include <QHash>
 #include "syncclient.h"
 
 #include "credentialvault.h"
@@ -1251,39 +1253,180 @@ QByteArray fetchCommand(quint64 startUid, quint64 endUid)
 }
 
 
-// Remote ids: plain digits are INBOX UIDs; "S<uid>" are UIDs in the Sent folder.
+// Remote ids: plain digits are INBOX UIDs; a leading S/A/T/J marks the Sent, Archive,
+// Trash or Junk folder (resolved through LIST / SPECIAL-USE, see FolderNames).
+struct FolderKind {
+    const char *key;
+    QChar prefix;
+    const char *messageFolder;
+    const char *defaultName;
+    const char *specialUse;
+};
+const FolderKind kFolderKinds[] = {
+    {"sent", QLatin1Char('S'), "sent", "Sent", "\\sent"},
+    {"archive", QLatin1Char('A'), "archive", "Archive", "\\archive"},
+    {"trash", QLatin1Char('T'), "trash", "Trash", "\\trash"},
+    {"junk", QLatin1Char('J'), "junk", "Junk", "\\junk"},
+};
+
+const FolderKind *folderKindForPrefix(QChar prefix)
+{
+    for (const FolderKind &kind : kFolderKinds) {
+        if (kind.prefix == prefix) {
+            return &kind;
+        }
+    }
+    return nullptr;
+}
+
+const FolderKind *folderKindForKey(const QString &key)
+{
+    for (const FolderKind &kind : kFolderKinds) {
+        if (key == QLatin1String(kind.key)) {
+            return &kind;
+        }
+    }
+    return nullptr;
+}
+
+// Server folder names per account, learned from LIST during sync and reused by body fetches,
+// actions and APPEND (which run on their own connections). Falls back to conventional names.
+QMutex &folderNameMutex()
+{
+    static QMutex mutex;
+    return mutex;
+}
+QHash<QString, QHash<QString, QString>> &folderNameCache()
+{
+    static QHash<QString, QHash<QString, QString>> cache;
+    return cache;
+}
+
+bool hasCachedFolderNames(const QString &email)
+{
+    QMutexLocker lock(&folderNameMutex());
+    return folderNameCache().contains(email);
+}
+
+void cacheFolderNames(const QString &email, const QHash<QString, QString> &names)
+{
+    QMutexLocker lock(&folderNameMutex());
+    folderNameCache().insert(email, names);
+}
+
+QString folderNameFor(const QString &email, const FolderKind &kind)
+{
+    QMutexLocker lock(&folderNameMutex());
+    return folderNameCache().value(email).value(QString::fromLatin1(kind.key),
+                                                 QString::fromLatin1(kind.defaultName));
+}
+
+QByteArray quoteMailbox(const QString &name)
+{
+    QByteArray out = name.toUtf8();
+    out.replace('\\', "\\\\");
+    out.replace('"', "\\\"");
+    return '"' + out + '"';
+}
+
+// Parses LIST replies and picks Sent/Archive/Trash/Junk: RFC 6154 special-use attributes
+// first, then conventional names. Unselectable folders are ignored.
+QHash<QString, QString> parseFolderList(const ImapConnection::Reply &reply)
+{
+    static const QRegularExpression lineExpression(
+        QStringLiteral("^\\* LIST \\(([^)]*)\\) (?:\"((?:[^\"\\\\]|\\\\.)*)\"|(\\S+)) "
+                       "(?:\"((?:[^\"\\\\]|\\\\.)*)\"|(\\S+))\\s*$"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QHash<QString, QStringList> conventional{
+        {QStringLiteral("sent"), {QStringLiteral("sent"), QStringLiteral("sent items"),
+                                  QStringLiteral("sent mail"), QStringLiteral("sent messages")}},
+        {QStringLiteral("archive"), {QStringLiteral("archive"), QStringLiteral("archives")}},
+        {QStringLiteral("trash"), {QStringLiteral("trash"), QStringLiteral("deleted items"),
+                                   QStringLiteral("deleted messages"), QStringLiteral("bin")}},
+        {QStringLiteral("junk"), {QStringLiteral("junk"), QStringLiteral("spam"),
+                                  QStringLiteral("junk e-mail"), QStringLiteral("junk mail"),
+                                  QStringLiteral("bulk mail")}},
+    };
+    QHash<QString, QString> bySpecialUse;
+    QHash<QString, QString> byName;
+    for (const QByteArray &raw : reply.untagged) {
+        const QString line = QString::fromUtf8(raw.left(raw.indexOf("\r\n") < 0 ? raw.size() : raw.indexOf("\r\n")));
+        const QRegularExpressionMatch match = lineExpression.match(line);
+        if (!match.hasMatch()) {
+            continue;
+        }
+        const QString attributes = match.captured(1).toLower();
+        if (attributes.contains(QLatin1String("\\noselect")) || attributes.contains(QLatin1String("\\nonexistent"))) {
+            continue;
+        }
+        const QString delimiter = match.captured(2).isNull() ? match.captured(3) : match.captured(2);
+        QString name = match.captured(4).isNull() ? match.captured(5) : match.captured(4);
+        name.replace(QLatin1String("\\\""), QLatin1String("\""));
+        name.replace(QLatin1String("\\\\"), QLatin1String("\\"));
+        if (name.isEmpty()) {
+            continue;
+        }
+        for (const FolderKind &kind : kFolderKinds) {
+            if (attributes.contains(QLatin1String(kind.specialUse)) && !bySpecialUse.contains(QLatin1String(kind.key))) {
+                bySpecialUse.insert(QLatin1String(kind.key), name);
+            }
+        }
+        QString leaf = name;
+        if (delimiter.size() == 1 && delimiter != QLatin1String("NIL")) {
+            leaf = name.section(delimiter.at(0), -1);
+        }
+        for (auto it = conventional.cbegin(); it != conventional.cend(); ++it) {
+            if (it.value().contains(leaf.toLower()) && !byName.contains(it.key())) {
+                byName.insert(it.key(), name);
+            }
+        }
+    }
+    QHash<QString, QString> result = byName;
+    for (auto it = bySpecialUse.cbegin(); it != bySpecialUse.cend(); ++it) {
+        result.insert(it.key(), it.value());
+    }
+    return result;
+}
+
 struct ImapRef {
-    QByteArray mailbox = QByteArrayLiteral("INBOX");
+    QByteArray mailbox = QByteArrayLiteral("INBOX"); // ready for SELECT/EXAMINE
+    QByteArray folderKey;                              // empty for the inbox
     quint64 uid = 0;
     bool valid = false;
 };
 
-ImapRef parseImapRef(const QString &remoteId)
+ImapRef parseImapRef(const QString &remoteId, const QString &email)
 {
     ImapRef ref;
     QString digits = remoteId;
-    if (remoteId.startsWith(QLatin1Char('S'))) {
-        ref.mailbox = QByteArrayLiteral("Sent");
-        digits = remoteId.mid(1);
+    if (!remoteId.isEmpty()) {
+        if (const FolderKind *kind = folderKindForPrefix(remoteId.at(0))) {
+            ref.mailbox = quoteMailbox(folderNameFor(email, *kind));
+            ref.folderKey = QByteArray(kind->key);
+            digits = remoteId.mid(1);
+        }
     }
     ref.uid = digits.toULongLong(&ref.valid);
     ref.valid = ref.valid && ref.uid > 0;
     return ref;
 }
 
-// Best-effort pull of the Sent folder on an already-open, authenticated connection.
-// Never fails the batch; a missing Sent folder is simply skipped.
-void pullSent(ImapConnection &imap, const MailAccount &account, const MailSyncState &state,
-              MailSyncBatch *batch)
+// Best-effort pull of one non-inbox folder on an already-open, authenticated connection.
+// Never fails the batch; a missing folder is simply skipped. A UIDVALIDITY change drops the
+// folder's cached messages (batch->state.resetFolders) and re-pulls its newest messages.
+void pullFolder(ImapConnection &imap, const MailAccount &account, const MailSyncState &state,
+                const FolderKind &kind, const QString &mailbox, MailSyncBatch *batch)
 {
-    batch->state.sentCursor = state.sentCursor;
-    batch->state.sentValidity = state.sentValidity;
-    const ImapConnection::Reply selected = imap.command(QByteArrayLiteral("EXAMINE Sent"));
-    if (!selected.error.isEmpty() || !selected.ok) {
+    const QString key = QString::fromLatin1(kind.key);
+    const FolderCursor saved = state.folders.value(key);
+    batch->state.folders.insert(key, saved);
+    const QList<ImapConnection::Reply> selected = imap.pipeline(
+        {QByteArrayLiteral("EXAMINE ") + quoteMailbox(mailbox), QByteArrayLiteral("UID SEARCH ALL")});
+    if (selected.size() < 2 || !selected.at(0).error.isEmpty() || !selected.at(0).ok) {
         return;
     }
     QString text;
-    for (const QByteArray &line : selected.untagged) {
+    for (const QByteArray &line : selected.at(0).untagged) {
         text += QString::fromUtf8(line);
     }
     static const QRegularExpression validityExpression(
@@ -1298,15 +1441,33 @@ void pullSent(ImapConnection &imap, const MailAccount &account, const MailSyncSt
     const QString validity = validityMatch.captured(1);
     const quint64 uidNext = nextMatch.captured(1).toULongLong();
     bool cursorValid = false;
-    const quint64 saved = state.sentCursor.toULongLong(&cursorValid);
-    const bool trusted = cursorValid && !state.sentCursor.isEmpty() && state.sentValidity == validity;
-    const quint64 last = trusted ? saved
+    const quint64 savedUid = saved.cursor.toULongLong(&cursorValid);
+    const bool hadState = cursorValid && !saved.cursor.isEmpty() && !saved.validity.isEmpty();
+    const bool trusted = hadState && saved.validity == validity;
+    if (hadState && !trusted) {
+        batch->state.resetFolders << key; // UIDs are no longer valid: forget the old ones
+    }
+    if (selected.at(1).ok) {
+        QSet<QString> ids;
+        static const QRegularExpression numberExpression(QStringLiteral("\\d+"));
+        for (const QByteArray &line : selected.at(1).untagged) {
+            const QString searchLine = QString::fromLatin1(line);
+            if (!searchLine.startsWith(QLatin1String("* SEARCH"), Qt::CaseInsensitive)) {
+                continue;
+            }
+            auto numbers = numberExpression.globalMatch(searchLine);
+            while (numbers.hasNext()) {
+                ids.insert(QString(kind.prefix) + numbers.next().captured());
+            }
+        }
+        batch->folderServerIds.insert(QString(kind.prefix), ids);
+    }
+    const quint64 last = trusted ? savedUid
         : (uidNext > quint64(kMaximumMessagesPerSync + 1) ? uidNext - quint64(kMaximumMessagesPerSync + 1) : 0);
     const quint64 start = last + 1;
     const quint64 end = std::min(uidNext > 0 ? uidNext - 1 : 0, start + quint64(kMaximumMessagesPerSync - 1));
     if (start > end) {
-        batch->state.sentCursor = QString::number(last);
-        batch->state.sentValidity = validity;
+        batch->state.folders.insert(key, {QString::number(last), validity});
         return;
     }
     const ImapConnection::Reply fetch = imap.command(fetchCommand(start, end));
@@ -1318,22 +1479,48 @@ void pullSent(ImapConnection &imap, const MailAccount &account, const MailSyncSt
     if (!collectFetched(account, fetch, start, end, &messages, &parseError)) {
         return;
     }
+    const bool sent = key == QLatin1String("sent");
     for (QVariantMap message : messages) {
         const QString uid = message.value(QStringLiteral("remoteId")).toString();
-        const QString to = message.value(QStringLiteral("toHeader")).toString();
-        QString address;
-        const QString name = senderName(to, &address);
-        message.insert(QStringLiteral("messageId"), QStringLiteral("purelymail:%1:S%2").arg(account.id, uid));
-        message.insert(QStringLiteral("remoteId"), QStringLiteral("S") + uid);
-        message.insert(QStringLiteral("messageFolder"), QStringLiteral("sent"));
-        message.insert(QStringLiteral("unread"), false);
-        message.insert(QStringLiteral("sender"), name.isEmpty() ? to : name);
-        message.insert(QStringLiteral("address"), address.isEmpty() ? to : address);
-        message.insert(QStringLiteral("initials"), QStringLiteral("\u2197"));
+        const QString remote = QString(kind.prefix) + uid;
+        message.insert(QStringLiteral("messageId"),
+                       QStringLiteral("purelymail:%1:%2").arg(account.id, remote));
+        message.insert(QStringLiteral("remoteId"), remote);
+        message.insert(QStringLiteral("messageFolder"), QString::fromLatin1(kind.messageFolder));
+        if (sent) {
+            const QString to = message.value(QStringLiteral("toHeader")).toString();
+            QString address;
+            const QString name = senderName(to, &address);
+            message.insert(QStringLiteral("unread"), false);
+            message.insert(QStringLiteral("sender"), name.isEmpty() ? to : name);
+            message.insert(QStringLiteral("address"), address.isEmpty() ? to : address);
+            message.insert(QStringLiteral("initials"), QStringLiteral("↗"));
+        } else if (key == QLatin1String("trash") || key == QLatin1String("junk")) {
+            message.insert(QStringLiteral("unread"), false);
+        }
         batch->messages.append(message);
     }
-    batch->state.sentCursor = QString::number(end);
-    batch->state.sentValidity = validity;
+    batch->state.folders.insert(key, {QString::number(end), validity});
+}
+
+// Resolves folder names from the LIST reply (when present), caches them, then pulls
+// Sent, Archive, Trash and Junk.
+void pullExtraFolders(ImapConnection &imap, const MailAccount &account, const MailSyncState &state,
+                      const ImapConnection::Reply *listReply, MailSyncBatch *batch)
+{
+    batch->state.folders = state.folders;
+    if (listReply && listReply->ok) {
+        const QHash<QString, QString> names = parseFolderList(*listReply);
+        cacheFolderNames(account.email, names);
+    } else if (!hasCachedFolderNames(account.email)) {
+        const ImapConnection::Reply list = imap.command(QByteArrayLiteral("LIST \"\" \"*\""));
+        if (list.ok) {
+            cacheFolderNames(account.email, parseFolderList(list));
+        }
+    }
+    for (const FolderKind &kind : kFolderKinds) {
+        pullFolder(imap, account, state, kind, folderNameFor(account.email, kind), batch);
+    }
 }
 
 } // namespace
@@ -1371,6 +1558,8 @@ MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
     // Every UID still in the inbox, so server-side deletions can be mirrored locally.
     extra.append(QByteArrayLiteral("UID SEARCH ALL"));
     const qsizetype searchIndex = extra.size();
+    extra.append(QByteArrayLiteral("LIST \"\" \"*\""));
+    const qsizetype listIndex = extra.size();
     const QList<ImapConnection::Reply> first = imap.login(account.email, password, extra);
     auto fail = [&](const QString &message) {
         batch.error = message;
@@ -1427,6 +1616,9 @@ MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
         }
         batch.hasServerUids = true;
     }
+    if (!state.uidValidity.isEmpty() && state.uidValidity != uidValidity) {
+        batch.state.resetFolders << QStringLiteral("inbox"); // stale UIDs: drop and re-pull
+    }
     if (!trusted) {
         lastUid = uidNext > static_cast<quint64>(kMaximumMessagesPerSync + 1)
             ? uidNext - static_cast<quint64>(kMaximumMessagesPerSync + 1)
@@ -1439,7 +1631,7 @@ MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
         batch.state.cursor = QString::number(lastUid);
         batch.state.uidValidity = uidValidity;
         batch.succeeded = true;
-        pullSent(imap, account, state, &batch);
+        pullExtraFolders(imap, account, state, first.size() > listIndex ? &first.at(listIndex) : nullptr, &batch);
         imap.logout();
         return batch;
     }
@@ -1468,7 +1660,7 @@ MailSyncBatch PurelyMailImapClient::sync(const MailAccount &account,
     batch.state.cursor = QString::number(endUid);
     batch.state.uidValidity = uidValidity;
     batch.succeeded = true;
-    pullSent(imap, account, state, &batch);
+    pullExtraFolders(imap, account, state, first.size() > listIndex ? &first.at(listIndex) : nullptr, &batch);
     imap.logout();
     return batch;
 }
@@ -1480,7 +1672,7 @@ MailAttachmentResult PurelyMailImapClient::fetchAttachment(const MailAccount &ac
                                                            SyncCancellationToken cancellation) const
 {
     MailAttachmentResult result;
-    const ImapRef ref = parseImapRef(remoteId);
+    const ImapRef ref = parseImapRef(remoteId, account.email);
     const bool uidValid = ref.valid;
     const quint64 uid = ref.uid;
     if (!validAccount(account, MailProvider::PurelyMail, password, &result.error)) {
@@ -1532,7 +1724,7 @@ MailFullBodyResult PurelyMailImapClient::fetchPlainTextBody(const MailAccount &a
                                                             SyncCancellationToken cancellation) const
 {
     MailFullBodyResult result;
-    const ImapRef ref = parseImapRef(remoteId);
+    const ImapRef ref = parseImapRef(remoteId, account.email);
     const bool uidValid = ref.valid;
     const quint64 uid = ref.uid;
     if (!validAccount(account, MailProvider::PurelyMail, password, &result.error)) {
@@ -1722,7 +1914,7 @@ MailActionResult PurelyMailImapClient::applyActions(const MailAccount &account,
     QList<qsizetype> replyIndex; // reply position per item (login is reply 0)
     QByteArray current;
     for (const MailActionItem &item : items) {
-        const ImapRef ref = parseImapRef(item.remoteId);
+        const ImapRef ref = parseImapRef(item.remoteId, account.email);
         const QByteArray u = QByteArray::number(ref.uid);
         QByteArray command;
         if (!ref.valid) {
@@ -1732,9 +1924,11 @@ MailActionResult PurelyMailImapClient::applyActions(const MailAccount &account,
         } else if (item.kind == QLatin1String("star")) {
             command = "UID STORE " + u + (item.value ? " +FLAGS.SILENT (\\Flagged)" : " -FLAGS.SILENT (\\Flagged)");
         } else if (item.kind == QLatin1String("archive")) {
-            command = "UID MOVE " + u + " Archive";
+            command = ref.folderKey == "archive" ? QByteArrayLiteral("NOOP")
+                : "UID MOVE " + u + " " + quoteMailbox(folderNameFor(account.email, kFolderKinds[1]));
         } else if (item.kind == QLatin1String("trash")) {
-            command = "UID MOVE " + u + " Trash";
+            command = ref.folderKey == "trash" ? QByteArrayLiteral("NOOP")
+                : "UID MOVE " + u + " " + quoteMailbox(folderNameFor(account.email, kFolderKinds[2]));
         } else {
             command = QByteArrayLiteral("NOOP");
         }
@@ -1793,7 +1987,17 @@ QString PurelyMailImapClient::appendMessage(const MailAccount &account, const QS
         imap.logout();
         return QStringLiteral("PurelyMail rejected the IMAP login.");
     }
-    const ImapConnection::Reply reply = imap.append(mailbox.toLatin1(), QByteArrayLiteral("\\Seen"), rfc822);
+    QString target = mailbox;
+    if (const FolderKind *kind = folderKindForKey(mailbox.toLower())) {
+        if (!hasCachedFolderNames(account.email)) {
+            const ImapConnection::Reply list = imap.command(QByteArrayLiteral("LIST \"\" \"*\""));
+            if (list.ok) {
+                cacheFolderNames(account.email, parseFolderList(list));
+            }
+        }
+        target = folderNameFor(account.email, *kind);
+    }
+    const ImapConnection::Reply reply = imap.append(target.toUtf8(), QByteArrayLiteral("\\Seen"), rfc822);
     imap.logout();
     if (!reply.error.isEmpty()) {
         return reply.error;

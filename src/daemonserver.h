@@ -19,6 +19,9 @@ public:
     // Returns false if another daemon already owns the socket.
     bool listen(QString *error = nullptr);
 
+    // Notification clicked: tell connected UIs to show the message, or start one.
+    void requestOpen(const QString &messageId);
+
 signals:
     void quitRequested();
 

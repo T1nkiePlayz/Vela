@@ -285,6 +285,45 @@ int MailStore::pruneInboxMissing(const QString &accountId, const QSet<QString> &
     return removeRemoteMessages(accountId, gone);
 }
 
+int MailStore::pruneFolderMissing(const QString &accountId, const QString &prefix,
+                                 const QSet<QString> &serverIds)
+{
+    QSqlQuery select(m_database);
+    select.prepare(QStringLiteral(
+        "SELECT remote_id FROM messages WHERE account_id=:a AND remote_id GLOB :p"));
+    select.bindValue(QStringLiteral(":a"), accountId);
+    select.bindValue(QStringLiteral(":p"), prefix + QStringLiteral("[0-9]*"));
+    QStringList gone;
+    if (select.exec()) {
+        while (select.next()) {
+            if (!serverIds.contains(select.value(0).toString())) {
+                gone << select.value(0).toString();
+            }
+        }
+    }
+    return removeRemoteMessages(accountId, gone);
+}
+
+int MailStore::dropMovedCopies(const QString &accountId, const QString &folder,
+                               const QList<QPair<QString, QString>> &subjectAddress)
+{
+    int removed = 0;
+    for (const auto &pair : subjectAddress) {
+        QSqlQuery drop(m_database);
+        drop.prepare(QStringLiteral(
+            "DELETE FROM messages WHERE id = (SELECT id FROM messages WHERE account_id=:a AND folder=:f "
+            "AND remote_id GLOB '[0-9]*' AND subject=:s AND address=:d LIMIT 1)"));
+        drop.bindValue(QStringLiteral(":a"), accountId);
+        drop.bindValue(QStringLiteral(":f"), folder);
+        drop.bindValue(QStringLiteral(":s"), pair.first);
+        drop.bindValue(QStringLiteral(":d"), pair.second);
+        if (drop.exec()) {
+            removed += drop.numRowsAffected();
+        }
+    }
+    return removed;
+}
+
 bool MailStore::saveContacts(const QList<QVariantMap> &contacts)
 {
     if (!m_database.transaction()) {
@@ -712,6 +751,12 @@ bool MailStore::removeAccount(const QString &accountId, QString *error)
     }
 
     QSqlQuery removeSyncState(m_database);
+    {
+        QSqlQuery removeFolders(m_database);
+        removeFolders.prepare(QStringLiteral("DELETE FROM folder_sync_state WHERE account_id = :account_id"));
+        removeFolders.bindValue(QStringLiteral(":account_id"), accountId);
+        removeFolders.exec();
+    }
     removeSyncState.prepare(QStringLiteral("DELETE FROM account_sync_state WHERE account_id = :account_id"));
     removeSyncState.bindValue(QStringLiteral(":account_id"), accountId);
     if (!removeSyncState.exec()) {
@@ -883,20 +928,26 @@ bool MailStore::loadSyncState(const QString &accountId, MailSyncState *state, QS
 
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
-        "SELECT cursor, uid_validity, sent_cursor, sent_validity FROM account_sync_state "
-        "WHERE account_id = :account_id"));
+        "SELECT cursor, uid_validity FROM account_sync_state WHERE account_id = :account_id"));
     query.bindValue(QStringLiteral(":account_id"), accountId);
     if (!query.exec()) {
         assignError(error, QStringLiteral("Cannot read account sync state"), query.lastError());
         return false;
     }
+    *state = {};
     if (query.next()) {
         state->cursor = query.value(0).toString();
         state->uidValidity = query.value(1).toString();
-        state->sentCursor = query.value(2).toString();
-        state->sentValidity = query.value(3).toString();
-    } else {
-        *state = {};
+    }
+    QSqlQuery folders(m_database);
+    folders.prepare(QStringLiteral(
+        "SELECT folder, cursor, validity FROM folder_sync_state WHERE account_id = :account_id"));
+    folders.bindValue(QStringLiteral(":account_id"), accountId);
+    if (folders.exec()) {
+        while (folders.next()) {
+            state->folders.insert(folders.value(0).toString(),
+                                  {folders.value(1).toString(), folders.value(2).toString()});
+        }
     }
     return true;
 }
@@ -928,6 +979,27 @@ bool MailStore::applySyncBatch(const QString &accountId,
         return false;
     }
     accountExists.finish();
+
+    for (const QString &folder : state.resetFolders) {
+        // UIDVALIDITY changed: every cached UID of that folder is meaningless now.
+        static const QHash<QString, QString> patterns{{QStringLiteral("inbox"), QStringLiteral("[0-9]*")},
+                                                      {QStringLiteral("sent"), QStringLiteral("S[0-9]*")},
+                                                      {QStringLiteral("archive"), QStringLiteral("A[0-9]*")},
+                                                      {QStringLiteral("trash"), QStringLiteral("T[0-9]*")},
+                                                      {QStringLiteral("junk"), QStringLiteral("J[0-9]*")}};
+        if (!patterns.contains(folder)) {
+            continue;
+        }
+        QSqlQuery reset(m_database);
+        reset.prepare(QStringLiteral("DELETE FROM messages WHERE account_id=:a AND remote_id GLOB :p"));
+        reset.bindValue(QStringLiteral(":a"), accountId);
+        reset.bindValue(QStringLiteral(":p"), patterns.value(folder));
+        if (!reset.exec()) {
+            assignError(error, QStringLiteral("Cannot reset a folder after a UIDVALIDITY change"), reset.lastError());
+            m_database.rollback();
+            return false;
+        }
+    }
 
     QSqlQuery minimumOrder(m_database);
     if (!minimumOrder.exec(QStringLiteral("SELECT COALESCE(MIN(sort_order), 0) FROM messages"))
@@ -976,14 +1048,10 @@ bool MailStore::applySyncBatch(const QString &accountId,
 
     QSqlQuery saveState(m_database);
     saveState.prepare(QStringLiteral(
-        "INSERT INTO account_sync_state (account_id, cursor, uid_validity, sent_cursor, sent_validity, "
-        "last_synced_at) VALUES (:account_id, :cursor, :uid_validity, :sent_cursor, :sent_validity, "
-        ":last_synced_at) "
+        "INSERT INTO account_sync_state (account_id, cursor, uid_validity, last_synced_at) "
+        "VALUES (:account_id, :cursor, :uid_validity, :last_synced_at) "
         "ON CONFLICT(account_id) DO UPDATE SET cursor=excluded.cursor, "
-        "uid_validity=excluded.uid_validity, sent_cursor=excluded.sent_cursor, "
-        "sent_validity=excluded.sent_validity, last_synced_at=excluded.last_synced_at"));
-    saveState.bindValue(QStringLiteral(":sent_cursor"), state.sentCursor.isNull() ? QStringLiteral("") : state.sentCursor);
-    saveState.bindValue(QStringLiteral(":sent_validity"), state.sentValidity.isNull() ? QStringLiteral("") : state.sentValidity);
+        "uid_validity=excluded.uid_validity, last_synced_at=excluded.last_synced_at"));
     saveState.bindValue(QStringLiteral(":account_id"), accountId);
     saveState.bindValue(QStringLiteral(":cursor"),
                         state.cursor.isNull() ? QStringLiteral("") : state.cursor);
@@ -995,6 +1063,21 @@ bool MailStore::applySyncBatch(const QString &accountId,
         assignError(error, QStringLiteral("Cannot save account sync state"), saveState.lastError());
         m_database.rollback();
         return false;
+    }
+    for (auto it = state.folders.cbegin(); it != state.folders.cend(); ++it) {
+        QSqlQuery folderState(m_database);
+        folderState.prepare(QStringLiteral(
+            "INSERT OR REPLACE INTO folder_sync_state (account_id, folder, cursor, validity) "
+            "VALUES (:a, :f, :c, :v)"));
+        folderState.bindValue(QStringLiteral(":a"), accountId);
+        folderState.bindValue(QStringLiteral(":f"), it.key());
+        folderState.bindValue(QStringLiteral(":c"), it.value().cursor);
+        folderState.bindValue(QStringLiteral(":v"), it.value().validity);
+        if (!folderState.exec()) {
+            assignError(error, QStringLiteral("Cannot save folder sync state"), folderState.lastError());
+            m_database.rollback();
+            return false;
+        }
     }
     if (!m_database.commit()) {
         assignError(error, QStringLiteral("Cannot commit synchronized mail"), m_database.lastError());
@@ -1029,7 +1112,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 13) {
+    if (version > 14) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
@@ -1319,6 +1402,21 @@ bool MailStore::initializeSchema(QString *error)
             || !schema.exec(QStringLiteral("ALTER TABLE account_sync_state ADD COLUMN sent_validity TEXT NOT NULL DEFAULT ''"))
             || !schema.exec(QStringLiteral("PRAGMA user_version=13"))) {
             assignError(error, QStringLiteral("Cannot migrate sent-folder sync state"), schema.lastError());
+            return false;
+        }
+    }
+    if (version < 14) {
+        QSqlQuery schema(m_database);
+        if (!schema.exec(QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS folder_sync_state (account_id TEXT NOT NULL, folder TEXT NOT NULL, "
+                "cursor TEXT NOT NULL DEFAULT '', validity TEXT NOT NULL DEFAULT '', "
+                "PRIMARY KEY (account_id, folder))"))
+            || !schema.exec(QStringLiteral(
+                "INSERT OR IGNORE INTO folder_sync_state (account_id, folder, cursor, validity) "
+                "SELECT account_id, 'sent', sent_cursor, sent_validity FROM account_sync_state "
+                "WHERE sent_validity <> ''"))
+            || !schema.exec(QStringLiteral("PRAGMA user_version=14"))) {
+            assignError(error, QStringLiteral("Cannot migrate folder sync state"), schema.lastError());
             return false;
         }
     }

@@ -10,7 +10,7 @@ set(CMAKE_AUTOUIC ON)
 
 include(CTest)
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core DBus Gui Network NetworkAuth Quick QuickControls2 Sql)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core DBus Gui Network NetworkAuth Quick QuickControls2 Sql Widgets)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SECRET REQUIRED IMPORTED_TARGET libsecret-1)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.85)
@@ -41,6 +41,8 @@ qt_add_executable(vela
     src/mailmodel.h
     src/daemonlink.cpp
     src/daemonlink.h
+    src/trayicon.cpp
+    src/trayicon.h
     src/trustedsenders.cpp
     src/trustedsenders.h
     src/rulebook.cpp
@@ -120,6 +122,7 @@ qt_add_qml_module(vela
 target_link_libraries(vela PRIVATE
     Qt6::Core
     Qt6::Gui
+    Qt6::Widgets
     Qt6::NetworkAuth
     Qt6::Quick
     Qt6::QuickControls2

@@ -9,7 +9,10 @@
 #include "mailstore.h"
 #include "daemonlink.h"
 
-#include <QGuiApplication>
+#include "trayicon.h"
+
+#include <QApplication>
+#include <QWindow>
 #include <QFile>
 #include <QDir>
 #include <QUrl>
@@ -20,7 +23,7 @@
 
 int main(int argc, char *argv[])
 {
-    QGuiApplication app(argc, argv);
+    QApplication app(argc, argv);
     QGuiApplication::setApplicationName(QStringLiteral("vela"));
     QGuiApplication::setApplicationVersion(QString::fromLatin1(VELA_VERSION));
     QGuiApplication::setOrganizationName(QStringLiteral("Vela"));
@@ -90,12 +93,40 @@ int main(int argc, char *argv[])
             std::fprintf(stderr, "%s\n", qPrintable(warning.toString()));
         }
     });
+    TrayIcon tray;
+    engine.rootContext()->setContextProperty(QStringLiteral("tray"), &tray);
+    QObject::connect(&mailbox, &MailModel::unreadCountChanged, &tray, [&]() {
+        tray.setUnread(mailbox.unreadForFolder(QStringLiteral("inbox")));
+    });
+    tray.setUnread(mailbox.unreadForFolder(QStringLiteral("inbox")));
+    QObject::connect(&tray, &TrayIcon::syncRequested, &syncManager, &DaemonLink::syncNow);
+    QObject::connect(&tray, &TrayIcon::quitRequested, &app, &QCoreApplication::quit);
+    const auto raiseWindow = [&engine]() {
+        for (QObject *root : engine.rootObjects()) {
+            if (auto *window = qobject_cast<QWindow *>(root)) {
+                window->show();
+                window->raise();
+                window->requestActivate();
+            }
+        }
+    };
+    QObject::connect(&tray, &TrayIcon::showRequested, &app, raiseWindow);
+    QObject::connect(&syncManager, &DaemonLink::openMessageRequested, &app,
+                     [&mailbox, raiseWindow](const QString &id) {
+        mailbox.showMessage(id);
+        raiseWindow();
+    });
     engine.load(QUrl(QStringLiteral("qrc:/qt/qml/Vela/qml/Main.qml")));
 
     if (engine.rootObjects().isEmpty()) {
         std::fprintf(stderr, "Vela's main QML view failed to load; embedded resource present: %s\n",
                      QFile::exists(QStringLiteral(":/qt/qml/Vela/qml/Main.qml")) ? "yes" : "no");
         return 1;
+    }
+    const QStringList arguments = app.arguments();
+    const int openIndex = arguments.indexOf(QStringLiteral("--open"));
+    if (openIndex >= 0 && openIndex + 1 < arguments.size()) {
+        mailbox.showMessage(arguments.at(openIndex + 1));
     }
     return app.exec();
 }

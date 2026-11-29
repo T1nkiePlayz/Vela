@@ -49,6 +49,7 @@ public:
                               const QString &html = {}, double sendAtMs = 0);
 
 signals:
+    void openMessageRequested(const QString &messageId);
     void attachmentSaved(const QString &messageId, const QString &attachmentId,
                          const QString &path, const QString &error);
     void settingsChanged();

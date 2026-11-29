@@ -8,13 +8,24 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QMap>
+#include <QSet>
+#include <QStringList>
 #include <QVariantMap>
+
+// Per-folder IMAP position for the non-inbox folders (keys: sent, archive, trash, junk).
+struct FolderCursor {
+    QString cursor;
+    QString validity;
+};
 
 struct MailSyncState {
     QString cursor;
     QString uidValidity;
-    QString sentCursor;    // PurelyMail Sent folder cursor/validity
-    QString sentValidity;
+    QMap<QString, FolderCursor> folders;
+    // Folders whose UIDVALIDITY changed: their cached server messages are dropped when the
+    // batch is applied (keys as above plus "inbox").
+    QStringList resetFolders;
 };
 
 class MailStore final
@@ -65,6 +76,13 @@ public:
     bool hasMessage(const QString &messageId) const;
     // Removes one local-only Sent copy per subject once the server copy was pulled. Returns rows removed.
     int dropLocalSentCopies(const QString &accountId, const QStringList &subjects);
+    // Removes cached server messages of one IMAP folder (by remote-id prefix) that are no longer
+    // on the server. Returns rows removed.
+    int pruneFolderMissing(const QString &accountId, const QString &prefix, const QSet<QString> &serverIds);
+    // Drops local rows that a server-side move has replaced: same subject+address in the target
+    // folder with a stale inbox-style remote id. Returns rows removed.
+    int dropMovedCopies(const QString &accountId, const QString &folder,
+                        const QList<QPair<QString, QString>> &subjectAddress);
     bool loadSyncState(const QString &accountId, MailSyncState *state, QString *error = nullptr) const;
     bool applySyncBatch(const QString &accountId,
                         const QList<QVariantMap> &messages,

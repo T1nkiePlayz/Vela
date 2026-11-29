@@ -311,6 +311,7 @@ void MailModel::setFolder(const QString &folderName)
         QStringLiteral("all"),
         QStringLiteral("archive"),
         QStringLiteral("trash"),
+        QStringLiteral("junk"),
         QStringLiteral("snoozed")
     };
     if (!folders.contains(folderName) || folderName == m_folder) {
@@ -361,6 +362,19 @@ void MailModel::openMessage(const QString &id)
 void MailModel::retryFullBody(const QString &id)
 {
     requestFullBody(id);
+}
+
+void MailModel::showMessage(const QString &id)
+{
+    const int index = indexForId(id);
+    if (index < 0) {
+        return;
+    }
+    const QString folder = m_messages.at(index).folder;
+    setFolder(folder == QLatin1String("archive") || folder == QLatin1String("trash")
+            || folder == QLatin1String("junk") ? folder
+                                                                                      : QStringLiteral("inbox"));
+    openMessage(id);
 }
 
 void MailModel::selectMessage(const QString &id)

@@ -34,6 +34,12 @@ ApplicationWindow {
     minimumHeight: 680
     visible: true
     title: "Vela"
+    onClosing: function (close) {
+        if (tray.closeToTray && tray.available) {
+            close.accepted = false
+            window.hide()
+        }
+    }
     color: surface
     font.family: "Adwaita Sans"
     font.pixelSize: 13
@@ -53,6 +59,7 @@ ApplicationWindow {
         case "snoozed": return "Snoozed"
         case "archive": return "Archive"
         case "trash": return "Trash"
+        case "junk": return "Junk"
         default: return "Inbox"
         }
     }
@@ -160,6 +167,7 @@ ApplicationWindow {
                         { key: "drafts", label: "Drafts", icon: "▤" },
                         { key: "archive", label: "Archive", icon: "▥" },
                         { key: "trash", label: "Trash", icon: "✕" },
+                        { key: "junk", label: "Junk", icon: "⚠" },
                         { key: "all", label: "All mail", icon: "▱" }
                     ]
 
@@ -1441,6 +1449,20 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
             }
+            Switch {
+                text: "Close to tray"
+                visible: tray.available
+                checked: tray.closeToTray
+                onToggled: tray.closeToTray = checked
+            }
+            Text {
+                visible: tray.available
+                text: "Keep the window in the system tray when closed. The background process syncs either way; quitting from the tray menu exits the window."
+                color: muted
+                font.pixelSize: 10
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
             Text {
                 text: "Undo send window"
                 color: ink
@@ -1505,33 +1527,76 @@ ApplicationWindow {
             }
             RowLayout {
                 Layout.fillWidth: true
+                Text { text: "Match"; color: secondaryText; font.pixelSize: 12 }
                 ComboBox {
-                    id: ruleField
-                    readonly property var keys: ["from", "subject", "any"]
-                    model: ["From contains", "Subject contains", "Anything contains"]
+                    id: ruleMatch
+                    readonly property var keys: ["all", "any"]
+                    model: ["all conditions", "any condition"]
                 }
-                TextField {
-                    id: ruleText
+                Item { Layout.fillWidth: true }
+                Button {
+                    text: "+ Condition"
+                    enabled: ruleConditions.count < 8
+                    onClicked: ruleConditions.append({field: 0, op: 0, value: ""})
+                }
+            }
+            ListModel { id: ruleConditions; ListElement { field: 0; op: 0; value: "" } }
+            Repeater {
+                model: ruleConditions
+                delegate: RowLayout {
                     Layout.fillWidth: true
-                    placeholderText: "text"
-                    onAccepted: addRule.clicked()
+                    ComboBox {
+                        readonly property var keys: ["from", "subject", "body", "any"]
+                        model: ["From", "Subject", "Body", "Anything"]
+                        currentIndex: field
+                        onActivated: ruleConditions.setProperty(index, "field", currentIndex)
+                    }
+                    ComboBox {
+                        readonly property var keys: ["contains", "not", "is", "starts"]
+                        model: ["contains", "does not contain", "is", "starts with"]
+                        currentIndex: op
+                        onActivated: ruleConditions.setProperty(index, "op", currentIndex)
+                    }
+                    TextField {
+                        Layout.fillWidth: true
+                        placeholderText: "text"
+                        text: value
+                        onTextEdited: ruleConditions.setProperty(index, "value", text)
+                    }
+                    ToolButton {
+                        text: "\u2715"
+                        visible: ruleConditions.count > 1
+                        onClicked: ruleConditions.remove(index)
+                    }
                 }
             }
             RowLayout {
                 Layout.fillWidth: true
-                ComboBox {
-                    id: ruleAction
-                    Layout.fillWidth: true
-                    readonly property var keys: ["read", "star", "archive", "trash"]
-                    model: ["Mark as read", "Star", "Archive", "Move to Trash"]
-                }
+                Text { text: "Then"; color: secondaryText; font.pixelSize: 12 }
+                CheckBox { id: actRead; text: "Mark read" }
+                CheckBox { id: actStar; text: "Star" }
+                CheckBox { id: actArchive; text: "Archive" }
+                CheckBox { id: actTrash; text: "Trash" }
+                Item { Layout.fillWidth: true }
                 Button {
                     id: addRule
                     text: "Add rule"
                     onClicked: {
-                        if (ruleBook.add("", ruleField.keys[ruleField.currentIndex], ruleText.text,
-                                         ruleAction.keys[ruleAction.currentIndex])) {
-                            ruleText.clear()
+                        var fields = ["from", "subject", "body", "any"]
+                        var ops = ["contains", "not", "is", "starts"]
+                        var conds = []
+                        for (var i = 0; i < ruleConditions.count; ++i) {
+                            var c = ruleConditions.get(i)
+                            conds.push({field: fields[c.field], op: ops[c.op], text: c.value})
+                        }
+                        var acts = []
+                        if (actRead.checked) acts.push("read")
+                        if (actStar.checked) acts.push("star")
+                        if (actArchive.checked) acts.push("archive")
+                        if (actTrash.checked) acts.push("trash")
+                        if (ruleBook.addRule("", ruleMatch.keys[ruleMatch.currentIndex], conds, acts)) {
+                            ruleConditions.clear()
+                            ruleConditions.append({field: 0, op: 0, value: ""})
                         }
                     }
                 }
@@ -1545,8 +1610,10 @@ ApplicationWindow {
                     width: ListView.view.width
                     Switch { checked: modelData.enabled; onToggled: ruleBook.setEnabled(index, checked) }
                     Text {
-                        text: (modelData.field === "from" ? "From " : modelData.field === "subject" ? "Subject " : "Any ")
-                              + "\u201c" + modelData.text + "\u201d \u2192 " + modelData.action
+                        text: modelData.conditions.map(function (c) {
+                                  return c.field + " " + c.op + " \u201c" + c.text + "\u201d"
+                              }).join(modelData.match === "any" ? " OR " : " AND ")
+                              + " \u2192 " + modelData.actions.join(", ")
                         color: secondaryText
                         font.pixelSize: 12
                         elide: Text.ElideRight

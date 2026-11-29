@@ -10,6 +10,29 @@
 Notifier::Notifier(QObject *parent)
     : QObject(parent)
 {
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (bus.isConnected()) {
+        const QString service = QStringLiteral("org.freedesktop.Notifications");
+        const QString path = QStringLiteral("/org/freedesktop/Notifications");
+        bus.connect(service, path, service, QStringLiteral("ActionInvoked"), this,
+                    SLOT(onActionInvoked(quint32, QString)));
+        bus.connect(service, path, service, QStringLiteral("NotificationClosed"), this,
+                    SLOT(onClosed(quint32, quint32)));
+    }
+}
+
+void Notifier::onActionInvoked(quint32 id, const QString &action)
+{
+    if (id != 0 && id == m_lastId && action == QLatin1String("default")) {
+        emit activated(m_lastMessageId);
+    }
+}
+
+void Notifier::onClosed(quint32 id, quint32)
+{
+    if (id == m_lastId) {
+        m_lastId = 0; // a closed popup cannot be replaced; start a fresh one next time
+    }
 }
 
 QString Notifier::sanitize(const QString &text, int maxLength)
@@ -36,8 +59,9 @@ QString Notifier::sanitize(const QString &text, int maxLength)
     return out.simplified();
 }
 
-void Notifier::notifyNewMail(const QString &title, const QString &body)
+void Notifier::notifyNewMail(const QString &title, const QString &body, const QString &messageId)
 {
+    m_lastMessageId = messageId;
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected()) {
         return;
@@ -47,7 +71,8 @@ void Notifier::notifyNewMail(const QString &title, const QString &body)
         QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("Notify"));
     // replaces_id lets a burst update one popup instead of stacking.
     call << QStringLiteral("Vela") << m_lastId << QStringLiteral("mail-unread")
-         << sanitize(title, 80) << sanitize(body, 200) << QStringList{}
+         << sanitize(title, 80) << sanitize(body, 200)
+         << QStringList{QStringLiteral("default"), QStringLiteral("Open")}
          << QVariantMap{{QStringLiteral("category"), QStringLiteral("email.arrived")},
                         {QStringLiteral("desktop-entry"), QStringLiteral("vela")}}
          << int(8000);

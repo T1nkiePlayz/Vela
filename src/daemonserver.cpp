@@ -4,10 +4,12 @@
 #include "app_paths.h"
 #include "syncmanager.h"
 
+#include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QProcess>
 
 namespace {
 QByteArray encode(const QJsonObject &object)
@@ -138,6 +140,20 @@ void DaemonServer::onReadyRead(QLocalSocket *socket)
             emit quitRequested();
         }
     }
+}
+
+void DaemonServer::requestOpen(const QString &messageId)
+{
+    if (!m_clients.isEmpty()) {
+        broadcast(encode({{QStringLiteral("ev"), QStringLiteral("openMessage")},
+                          {QStringLiteral("messageId"), messageId}}));
+        return;
+    }
+    QStringList args;
+    if (!messageId.isEmpty()) {
+        args << QStringLiteral("--open") << messageId;
+    }
+    QProcess::startDetached(QCoreApplication::applicationDirPath() + QStringLiteral("/vela"), args);
 }
 
 void DaemonServer::broadcast(const QByteArray &line)

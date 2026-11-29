@@ -55,6 +55,8 @@ public:
     Q_INVOKABLE void setSearchText(const QString &text);
     Q_INVOKABLE void selectMessage(const QString &id);
     Q_INVOKABLE void openMessage(const QString &id);
+    // Jump to a message from outside the list (notification click): inbox, selected, read.
+    Q_INVOKABLE void showMessage(const QString &id);
     Q_INVOKABLE void retryFullBody(const QString &id);
     void completeFullBodyFetch(const QString &messageId,
                                const QString &plainText,
