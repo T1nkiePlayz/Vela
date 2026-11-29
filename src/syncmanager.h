@@ -48,6 +48,8 @@ public:
     // Returns the outbox id, or an empty string with *error set.
     QString sendMessage(const QVariantMap &draft, QString *error);
     void retryQueuedSends();
+    // Undo send: succeeds only while the message is still inside its delay window.
+    bool cancelSend(const QString &outboxId);
     // Pushes queued read/star/archive/trash changes to the providers.
     void flushActions();
 
@@ -93,6 +95,7 @@ private:
     QThreadPool m_workerPool;
     QSet<QString> m_activeAccounts;
     QSet<QString> m_activeSends;
+    QSet<QString> m_delayedSends;
     QSet<QString> m_activeAttachments;
     QSet<QString> m_activeActionAccounts;
     QHash<QString, SyncCancellationToken> m_cancellationTokens;

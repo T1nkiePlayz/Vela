@@ -1102,6 +1102,7 @@ ApplicationWindow {
     }
 
     property bool composeBusy: false
+    property string composePendingId: ""
 
     Connections {
         target: syncManager
@@ -1117,12 +1118,24 @@ ApplicationWindow {
                 composeBody.clear()
                 composeDialog.attachments = []
                 composeStatus.text = ""
+            } else if (state === "cancelled") {
+                composeBusy = false
+                composePendingId = ""
+                composeStatus.text = "Send cancelled — your message is still here."
+            } else if (state === "sending") {
+                composePendingId = ""
+                composeStatus.text = "Sending…"
             } else if (state === "failed") {
                 composeBusy = false
+                composePendingId = ""
                 composeStatus.text = "Not sent: " + error
             } else if (state === "uncertain") {
                 composeBusy = false
                 composeStatus.text = "Delivery unknown (" + error + ") — check your Sent folder before resending."
+            } else if (state === "queued" && error.length === 0) {
+                composePendingId = id
+                composeStatus.text = syncManager.undoSendSeconds > 0
+                    ? "Sending in " + syncManager.undoSendSeconds + " s…" : "Sending…"
             } else if (state === "queued" && error.length > 0) {
                 composeStatus.text = "Temporary problem, retrying: " + error
             }
@@ -1179,6 +1192,19 @@ ApplicationWindow {
                 font.pixelSize: 10
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
+            }
+            Text {
+                text: "Undo send window"
+                color: ink
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+            }
+            ComboBox {
+                Layout.fillWidth: true
+                readonly property var secs: [0, 5, 10, 20, 30, 60]
+                model: ["Off", "5 seconds", "10 seconds", "20 seconds", "30 seconds", "60 seconds"]
+                currentIndex: Math.max(0, secs.indexOf(syncManager.undoSendSeconds))
+                onActivated: syncManager.undoSendSeconds = secs[currentIndex]
             }
             Switch {
                 text: "Run in the background at login"
@@ -1399,6 +1425,12 @@ ApplicationWindow {
                     color: muted
                     font.pixelSize: 10
                     Layout.fillWidth: true
+                }
+                Button {
+                    visible: composePendingId.length > 0
+                    text: "Undo"
+                    flat: true
+                    onClicked: syncManager.undoSend(composePendingId)
                 }
                 Button {
                     id: composeSend

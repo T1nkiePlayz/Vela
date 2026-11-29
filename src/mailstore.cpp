@@ -680,6 +680,14 @@ bool MailStore::setOutboxState(const QString &id, const QString &state, const QS
     return true;
 }
 
+bool MailStore::cancelQueuedOutbox(const QString &id)
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("DELETE FROM outbox WHERE id=:id AND state='queued'"));
+    query.bindValue(QStringLiteral(":id"), id);
+    return query.exec() && query.numRowsAffected() == 1;
+}
+
 bool MailStore::recoverInterruptedSends(QString *error)
 {
     QSqlQuery query(m_database);

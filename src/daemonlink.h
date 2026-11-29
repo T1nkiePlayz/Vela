@@ -15,6 +15,7 @@ class DaemonLink final : public QObject, public SyncController
     Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
     Q_PROPERTY(int checkIntervalSeconds READ checkIntervalSeconds WRITE setCheckIntervalSeconds
                    NOTIFY settingsChanged)
+    Q_PROPERTY(int undoSendSeconds READ undoSendSeconds WRITE setUndoSendSeconds NOTIFY settingsChanged)
     Q_PROPERTY(bool autostartEnabled READ autostartEnabled WRITE setAutostartEnabled NOTIFY settingsChanged)
 
 public:
@@ -26,12 +27,15 @@ public:
 
     int checkIntervalSeconds() const;
     void setCheckIntervalSeconds(int seconds);
+    int undoSendSeconds() const;
+    void setUndoSendSeconds(int seconds);
     bool autostartEnabled() const;
     void setAutostartEnabled(bool enabled);
 
     Q_INVOKABLE void syncNow();
     void flushActions();
     void fetchFullBody(const QString &messageId, const QString &accountId, const QString &remoteId);
+    Q_INVOKABLE void undoSend(const QString &outboxId);
     Q_INVOKABLE void saveAttachment(const QString &messageId, const QString &accountId,
                                     const QString &remoteId, const QString &attachmentId,
                                     const QString &fileName);

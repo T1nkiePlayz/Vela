@@ -188,6 +188,22 @@ void DaemonLink::setCheckIntervalSeconds(int seconds)
     emit settingsChanged();
 }
 
+int DaemonLink::undoSendSeconds() const
+{
+    return QSettings().value(QStringLiteral("send/undoSeconds"), 10).toInt();
+}
+
+void DaemonLink::setUndoSendSeconds(int seconds)
+{
+    QSettings().setValue(QStringLiteral("send/undoSeconds"), std::clamp(seconds, 0, 60));
+    emit settingsChanged();
+}
+
+void DaemonLink::undoSend(const QString &outboxId)
+{
+    send({{QStringLiteral("op"), QStringLiteral("cancelSend")}, {QStringLiteral("id"), outboxId}});
+}
+
 bool DaemonLink::autostartEnabled() const
 {
     return QFile::exists(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)

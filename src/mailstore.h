@@ -55,6 +55,8 @@ public:
     bool setOutboxState(const QString &id, const QString &state, const QString &errorText,
                         const QString &remoteId = {}, bool countAttempt = false,
                         QString *error = nullptr);
+    // Cancels a message that has not started sending. False if it already left the queue.
+    bool cancelQueuedOutbox(const QString &id);
     bool recoverInterruptedSends(QString *error = nullptr);
     bool removePreviewMessages(QString *error = nullptr);
 

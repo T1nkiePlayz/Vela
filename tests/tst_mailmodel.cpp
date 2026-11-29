@@ -22,6 +22,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
+#include <QSettings>
 #include <QSignalSpy>
 #include <QHostAddress>
 #include <QHash>
@@ -1743,6 +1744,41 @@ private slots:
 
         QVERIFY(manager.removeAccount(accountId));
         QVERIFY(!vault.credentials.contains(key));
+    }
+
+    void undoSendCancelsInsideDelayWindowAndSendsAfter()
+    {
+        QSettings().setValue(QStringLiteral("send/undoSeconds"), 1);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        FakeCredentialVault vault;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        AccountManager manager(&store, &vault);
+        const QString accountId = manager.addAccount(QStringLiteral("purelymail"),
+                                                     QStringLiteral("owner@example.test"), QString{});
+        QVERIFY(manager.savePurelyMailPassword(accountId, QStringLiteral("pw")));
+        MockSmtpServer smtp;
+        PurelyMailSyncEndpoints endpoints;
+        endpoints.smtpUrl = smtp.url();
+        SyncManager sync(&store, &vault, {}, endpoints);
+        QSignalSpy states(&sync, &SyncManager::sendStateChanged);
+        auto draft = [&](const QString &subject) {
+            return QVariantMap{{"accountId", accountId}, {"from", "owner@example.test"},
+                               {"to", "friend@example.test"}, {"subject", subject}, {"body", "hello"}};
+        };
+        const QString first = sync.sendMessage(draft("cancel me"), &error);
+        QVERIFY2(!first.isEmpty(), qPrintable(error));
+        QVERIFY(sync.cancelSend(first));
+        QVERIFY(!sync.cancelSend(first));
+        QTest::qWait(1500);
+        QVERIFY(smtp.commands().isEmpty());
+
+        const QString second = sync.sendMessage(draft("send me"), &error);
+        QVERIFY(!second.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!smtp.commands().isEmpty(), 5'000);
+        QSettings().remove(QStringLiteral("send/undoSeconds"));
     }
 
     void accountSchemaDoesNotStoreCredentials()

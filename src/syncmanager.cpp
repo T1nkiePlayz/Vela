@@ -11,6 +11,7 @@
 
 #include <QMetaObject>
 #include <QPointer>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QDir>
 #include <QRunnable>
@@ -388,8 +389,31 @@ QString SyncManager::sendMessage(const QVariantMap &draft, QString *error)
         return fail(storeError);
     }
     emit sendStateChanged(id, QStringLiteral("queued"), {});
-    startSend(id);
+    QSettings().sync();
+    const int delaySeconds = std::clamp(QSettings().value(QStringLiteral("send/undoSeconds"), 10).toInt(), 0, 60);
+    if (delaySeconds == 0) {
+        startSend(id);
+    } else {
+        m_delayedSends.insert(id);
+        QPointer<SyncManager> self(this);
+        QTimer::singleShot(delaySeconds * 1000, this, [self, id]() {
+            if (self) {
+                self->m_delayedSends.remove(id);
+                self->startSend(id);
+            }
+        });
+    }
     return id;
+}
+
+bool SyncManager::cancelSend(const QString &outboxId)
+{
+    if (m_activeSends.contains(outboxId) || !m_store || !m_store->cancelQueuedOutbox(outboxId)) {
+        return false;
+    }
+    m_delayedSends.remove(outboxId);
+    emit sendStateChanged(outboxId, QStringLiteral("cancelled"), {});
+    return true;
 }
 
 void SyncManager::retryQueuedSends()
@@ -398,7 +422,9 @@ void SyncManager::retryQueuedSends()
         return;
     }
     for (const QString &id : m_store->outboxIdsInState(QStringLiteral("queued"))) {
-        startSend(id);
+        if (!m_delayedSends.contains(id)) {
+            startSend(id);
+        }
     }
 }
 
