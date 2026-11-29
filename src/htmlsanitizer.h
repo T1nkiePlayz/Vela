@@ -7,6 +7,7 @@ namespace HtmlSanitizer {
 struct Result {
     QString html;          // Qt rich-text subset, safe to display
     int blockedImages = 0; // remote/inline images that were not loaded
+    QString htmlWithImages; // same, but https images kept; empty when there are none
     bool truncated = false;
 };
 

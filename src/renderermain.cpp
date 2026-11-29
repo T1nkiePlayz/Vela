@@ -39,7 +39,8 @@ int main(int argc, char *argv[])
     }
     const HtmlSanitizer::Result r = HtmlSanitizer::sanitize(QString::fromUtf8(input));
     const QByteArray out = QJsonDocument(QJsonObject{{QStringLiteral("html"), r.html},
-                                                     {QStringLiteral("blockedImages"), r.blockedImages}})
+                                                     {QStringLiteral("blockedImages"), r.blockedImages},
+                                                     {QStringLiteral("htmlWithImages"), r.htmlWithImages}})
                                .toJson(QJsonDocument::Compact);
     std::fwrite(out.constData(), 1, size_t(out.size()), stdout);
     return 0;

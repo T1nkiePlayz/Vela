@@ -805,6 +805,15 @@ ApplicationWindow {
                             }
                             readonly property bool hasHtml: richInfo !== null && Boolean(richInfo.html)
                             property bool htmlOn: true
+                            property bool imagesOnce: false
+                            readonly property string senderDomain: trustedSenders.domainOf(selected.address || "")
+                            readonly property bool senderTrusted: {
+                                trustedSenders.userDomains // re-evaluate when the list changes
+                                return trustedSenders.isTrusted(selected.address || "")
+                            }
+                            readonly property bool imagesAllowed: imagesOnce || senderTrusted
+                            readonly property string currentId: selected.messageId || ""
+                            onCurrentIdChanged: imagesOnce = false
 
                             RowLayout {
                                 visible: parent.hasHtml
@@ -817,6 +826,19 @@ ApplicationWindow {
                                           : "Plain text"
                                     color: muted
                                     font.pixelSize: 11
+                                }
+                                Button {
+                                    flat: true
+                                    visible: parent.parent.htmlOn && parent.parent.richInfo.blockedImages > 0
+                                             && !parent.parent.imagesAllowed
+                                    text: "Load images"
+                                    onClicked: parent.parent.imagesOnce = true
+                                }
+                                Button {
+                                    flat: true
+                                    visible: parent.parent.senderDomain !== "" && !parent.parent.senderTrusted
+                                    text: "Always trust " + parent.parent.senderDomain
+                                    onClicked: trustedSenders.add(parent.parent.senderDomain)
                                 }
                                 Button {
                                     flat: true
@@ -838,7 +860,9 @@ ApplicationWindow {
 
                             Text {
                                 visible: parent.hasHtml && parent.htmlOn
-                                text: parent.hasHtml ? parent.richInfo.html : ""
+                                text: !parent.hasHtml ? ""
+                                      : (parent.imagesAllowed && parent.richInfo.htmlWithImages
+                                         ? parent.richInfo.htmlWithImages : parent.richInfo.html)
                                 color: secondaryText
                                 linkColor: accent
                                 font.pixelSize: 13
@@ -1089,6 +1113,7 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         width: Math.min(420, window.width - 40)
         standardButtons: Dialog.Close
+        height: Math.min(560, window.height - 40)
         readonly property var intervals: [15, 30, 60, 120, 300, 900, 1800, 3600]
         readonly property var labels: ["15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes",
                                        "15 minutes", "30 minutes", "1 hour"]
@@ -1118,6 +1143,44 @@ ApplicationWindow {
                 text: "Run in the background at login"
                 checked: syncManager.autostartEnabled
                 onToggled: syncManager.autostartEnabled = checked
+            }
+            Text {
+                text: "Trusted senders (images load automatically)"
+                color: ink
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                TextField {
+                    id: trustField
+                    Layout.fillWidth: true
+                    placeholderText: "example.com"
+                    onAccepted: addTrust.clicked()
+                }
+                Button {
+                    id: addTrust
+                    text: "Add"
+                    onClicked: { if (trustedSenders.add(trustField.text)) trustField.clear() }
+                }
+            }
+            ListView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 90)
+                clip: true
+                model: trustedSenders.userDomains
+                delegate: RowLayout {
+                    width: ListView.view.width
+                    Text { text: modelData; color: secondaryText; font.pixelSize: 12; Layout.fillWidth: true }
+                    ToolButton { text: "✕"; onClicked: trustedSenders.remove(modelData) }
+                }
+            }
+            Text {
+                text: "Also trusted by default: " + trustedSenders.defaultDomains.slice(0, 12).join(", ") + " and other large providers."
+                color: muted
+                font.pixelSize: 10
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
             }
         }
     }

@@ -89,7 +89,8 @@ bool isNameChar(QChar c) { return c.isLetterOrNumber() || c == u'-' || c == u':'
 
 } // namespace
 
-Result sanitize(const QString &input)
+namespace {
+Result sanitizeImpl(const QString &input, bool allowImages)
 {
     Result result;
     const QString in = input.size() > kMaxInput ? input.left(kMaxInput) : input;
@@ -172,6 +173,8 @@ Result sanitize(const QString &input)
         const QString name = in.mid(nameStart, j - nameStart).toLower();
         // Attributes.
         QString href;
+        QString imgSrc;
+        QString imgSize;
         bool selfClose = false;
         while (j < n && in.at(j) != u'>') {
             if (in.at(j).isSpace()) {
@@ -213,6 +216,14 @@ Result sanitize(const QString &input)
             }
             if (name == QLatin1String("a") && attr == QLatin1String("href")) {
                 href = safeHref(value);
+            } else if (name == QLatin1String("img")) {
+                if (attr == QLatin1String("src")) {
+                    imgSrc = safeHref(value);
+                } else if ((attr == QLatin1String("width") || attr == QLatin1String("height"))
+                           && !value.isEmpty() && value.size() <= 4 && value.toInt() > 0) {
+                    imgSize += QLatin1Char(' ') + attr + QStringLiteral("=\"") + QString::number(value.toInt())
+                        + QLatin1Char('"');
+                }
             }
         }
         i = j < n ? j + 1 : n;
@@ -238,7 +249,12 @@ Result sanitize(const QString &input)
         }
         if (name == QLatin1String("img") || name == QLatin1String("picture") || name == QLatin1String("source")) {
             if (!closing && name == QLatin1String("img")) {
-                ++result.blockedImages;
+                if (allowImages && imgSrc.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)) {
+                    out += QStringLiteral("<img src=\"") + escape(imgSrc) + QLatin1Char('"') + imgSize
+                        + QLatin1Char('>');
+                } else {
+                    ++result.blockedImages;
+                }
             }
             continue;
         }
@@ -272,6 +288,16 @@ Result sanitize(const QString &input)
     }
     closeAll();
     result.html = out;
+    return result;
+}
+} // namespace
+
+Result sanitize(const QString &input)
+{
+    Result result = sanitizeImpl(input, false);
+    if (result.blockedImages > 0) {
+        result.htmlWithImages = sanitizeImpl(input, true).html;
+    }
     return result;
 }
 

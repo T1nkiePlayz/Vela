@@ -41,6 +41,8 @@ qt_add_executable(vela
     src/mailmodel.h
     src/daemonlink.cpp
     src/daemonlink.h
+    src/trustedsenders.cpp
+    src/trustedsenders.h
     src/synccontroller.h
 )
 
@@ -128,6 +130,8 @@ if(BUILD_TESTING)
         src/accountmanager.cpp
         src/accountmanager.h
         tests/tst_mailmodel.cpp
+        src/trustedsenders.cpp
+        src/trustedsenders.h
         src/app_paths.cpp
         src/app_paths.h
         src/credentialvault.cpp

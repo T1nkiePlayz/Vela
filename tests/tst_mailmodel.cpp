@@ -4,6 +4,7 @@
 #include "gmailidentityverifier.h"
 #include "gmailoauthsession.h"
 #include "htmlsanitizer.h"
+#include "trustedsenders.h"
 #include "imapidlewatcher.h"
 #include "mailmodel.h"
 #include "mailstore.h"
@@ -1274,6 +1275,14 @@ private slots:
         QVERIFY(r.html.contains(QStringLiteral("1 &lt; 2")));
         QVERIFY(r.html.endsWith(QStringLiteral("<u>open</u>")));
         QCOMPARE(r.blockedImages, 1);
+        QVERIFY(r.htmlWithImages.contains(QStringLiteral("<img src=\"https://t.example/p.gif\">")));
+        QVERIFY(!r.html.contains(QStringLiteral("<img")));
+        const auto http = HtmlSanitizer::sanitize(QStringLiteral("<img src=\"http://x.example/a.png\" onerror=x>"));
+        QVERIFY(!http.htmlWithImages.contains(QStringLiteral("<img")));
+        TrustedSenders trust;
+        QVERIFY(trust.isTrusted(QStringLiteral("Bob <bob@mail.github.com>")));
+        QVERIFY(!trust.isTrusted(QStringLiteral("a@notgithub.com")));
+        QVERIFY(!trust.isTrusted(QStringLiteral("a@github.com.evil.test")));
         QCOMPARE(MimeParser::htmlPart("Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n"
                                       "--b\r\nContent-Type: text/plain\r\n\r\nplain\r\n"
                                       "--b\r\nContent-Type: text/html\r\n\r\n<b>h</b>\r\n--b--\r\n"),
