@@ -659,7 +659,7 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
         nextPageToken = cursorPageToken;
     } else if (cursorHistoryId.isEmpty()) {
         QUrlQuery query;
-        query.addQueryItem(QStringLiteral("q"), QStringLiteral("in:inbox"));
+        query.addQueryItem(QStringLiteral("q"), QStringLiteral("in:inbox OR in:sent"));
         query.addQueryItem(QStringLiteral("maxResults"), QString::number(kMaximumMessagesPerSync));
         const QJsonObject list = getJson(apiUrl(m_endpoints.apiBaseUrl,
                                                  QStringLiteral("/users/me/messages"), query));
@@ -693,7 +693,7 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
                 return batch;
             }
             QUrlQuery listQuery;
-            listQuery.addQueryItem(QStringLiteral("q"), QStringLiteral("in:inbox"));
+            listQuery.addQueryItem(QStringLiteral("q"), QStringLiteral("in:inbox OR in:sent"));
             listQuery.addQueryItem(QStringLiteral("maxResults"),
                                    QString::number(kMaximumMessagesPerSync));
             const QJsonObject list = getJson(apiUrl(m_endpoints.apiBaseUrl,
@@ -748,6 +748,7 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
         QUrlQuery query;
         query.addQueryItem(QStringLiteral("format"), QStringLiteral("metadata"));
         query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("From"));
+        query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("To"));
         query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("Subject"));
         query.addQueryItem(QStringLiteral("metadataHeaders"), QStringLiteral("Date"));
         long messageStatus = 0;
@@ -771,6 +772,21 @@ MailSyncBatch GmailSyncClient::sync(const MailAccount &account,
         }
         if (labelIds.contains(QStringLiteral("INBOX"))) {
             batch.messages.append(gmailMessage(account, remoteId, message));
+        } else if (labelIds.contains(QStringLiteral("SENT"))) {
+            // Sent mail is listed by recipient, read, and filed under Sent.
+            QVariantMap sent = gmailMessage(account, remoteId, message);
+            QString toAddress;
+            const QString to = senderName(headerValue(message.value(QStringLiteral("payload")).toObject(),
+                                                      QStringLiteral("To")).section(u',', 0, 0),
+                                          &toAddress);
+            if (!toAddress.isEmpty()) {
+                sent.insert(QStringLiteral("sender"), to);
+                sent.insert(QStringLiteral("address"), toAddress);
+                sent.insert(QStringLiteral("initials"), initialsFor(to));
+            }
+            sent.insert(QStringLiteral("messageFolder"), QStringLiteral("sent"));
+            sent.insert(QStringLiteral("unread"), false);
+            batch.messages.append(sent);
         }
     }
 

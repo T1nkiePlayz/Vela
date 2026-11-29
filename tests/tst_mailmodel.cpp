@@ -677,6 +677,36 @@ private slots:
                      .filePath(QStringLiteral("vela")));
     }
 
+    void draftsSaveReloadAndDelete()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        MailStore store;
+        QString error;
+        QVERIFY2(store.open(directory.filePath(QStringLiteral("mail.sqlite3")), &error), qPrintable(error));
+        MailModel model(&store);
+        const QString id = model.saveDraft({{QStringLiteral("accountId"), QStringLiteral("a")},
+                                            {QStringLiteral("to"), QStringLiteral("x@example.test")},
+                                            {QStringLiteral("cc"), QStringLiteral("c@example.test")},
+                                            {QStringLiteral("subject"), QStringLiteral("Hello")},
+                                            {QStringLiteral("plain"), QStringLiteral("body one")},
+                                            {QStringLiteral("html"), QStringLiteral("<b>body one</b>")}});
+        QVERIFY(id.startsWith(QStringLiteral("draft:")));
+        QCOMPARE(model.loadDraft(id).value(QStringLiteral("cc")).toString(), QStringLiteral("c@example.test"));
+        QCOMPARE(model.saveDraft({{QStringLiteral("id"), id}, {QStringLiteral("to"), QStringLiteral("x@example.test")},
+                                  {QStringLiteral("subject"), QStringLiteral("Hello 2")},
+                                  {QStringLiteral("plain"), QStringLiteral("two")}}), id);
+        const QVariantMap again = model.loadDraft(id);
+        QCOMPARE(again.value(QStringLiteral("subject")).toString(), QStringLiteral("Hello 2"));
+        QCOMPARE(again.value(QStringLiteral("plain")).toString(), QStringLiteral("two"));
+        model.setFolder(QStringLiteral("drafts"));
+        const int withDraft = model.rowCount();
+        QVERIFY(withDraft >= 1);
+        model.deleteDraft(id);
+        QCOMPARE(model.rowCount(), withDraft - 1);
+        QVERIFY(model.loadDraft(id).isEmpty());
+    }
+
     void startsWithInboxMessages()
     {
         MailModel model;

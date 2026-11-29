@@ -1,3 +1,6 @@
+#include <QUuid>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include "mailmodel.h"
 #include "mailstore.h"
 
@@ -511,6 +514,82 @@ void MailModel::sendMessage(const QString &to, const QString &subject, const QSt
     rebuildVisibleRows();
     emit selectedMessageChanged();
     emit unreadCountChanged();
+}
+
+QString MailModel::saveDraft(const QVariantMap &draft)
+{
+    if (!m_store) {
+        return {};
+    }
+    const QString id = draft.value(QStringLiteral("id")).toString().isEmpty()
+        ? QStringLiteral("draft:%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces))
+        : draft.value(QStringLiteral("id")).toString();
+    const QString plain = draft.value(QStringLiteral("plain")).toString();
+    const QString to = draft.value(QStringLiteral("to")).toString().trimmed();
+    const QString preview = plain.left(160).simplified();
+    const QVariantMap message{
+        {QStringLiteral("messageId"), id},
+        {QStringLiteral("accountId"), draft.value(QStringLiteral("accountId"))},
+        {QStringLiteral("remoteId"), QString{}},
+        {QStringLiteral("receivedAt"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+        {QStringLiteral("sender"), to.isEmpty() ? tr("(no recipient)") : to},
+        {QStringLiteral("address"), to},
+        {QStringLiteral("initials"), QStringLiteral("\u270e")},
+        {QStringLiteral("subject"), draft.value(QStringLiteral("subject")).toString()},
+        {QStringLiteral("preview"), preview},
+        {QStringLiteral("body"), preview},
+        {QStringLiteral("fullBody"), plain},
+        {QStringLiteral("fullBodyLoaded"), true},
+        {QStringLiteral("time"), tr("Draft")},
+        {QStringLiteral("messageFolder"), QStringLiteral("drafts")},
+        {QStringLiteral("avatarColor"), QStringLiteral("#8b79e8")},
+        {QStringLiteral("unread"), false},
+        {QStringLiteral("starred"), false}};
+    // Re-saving keeps the draft's place; first save goes to the top.
+    const bool existed = m_store->hasMessage(id);
+    if (existed) {
+        QString error;
+        if (!m_store->saveMessage(message, 0, &error)) {
+            return {};
+        }
+    } else if (!m_store->addLocalMessage(message)) {
+        return {};
+    }
+    const QJsonObject extra{{QStringLiteral("draftHtml"), draft.value(QStringLiteral("html")).toString()},
+                            {QStringLiteral("draftCc"), draft.value(QStringLiteral("cc")).toString()},
+                            {QStringLiteral("draftBcc"), draft.value(QStringLiteral("bcc")).toString()}};
+    m_store->saveInsights(id, QString::fromUtf8(QJsonDocument(extra).toJson(QJsonDocument::Compact)));
+    reload();
+    return id;
+}
+
+QVariantMap MailModel::loadDraft(const QString &id) const
+{
+    const int index = indexForId(id);
+    if (index < 0 || !m_store || m_messages.at(index).folder != QLatin1String("drafts")) {
+        return {};
+    }
+    const Message &message = m_messages.at(index);
+    const QJsonObject extra = QJsonDocument::fromJson(m_store->loadInsights(id).toUtf8()).object();
+    return {{QStringLiteral("id"), id},
+            {QStringLiteral("accountId"), message.accountId},
+            {QStringLiteral("to"), message.address},
+            {QStringLiteral("cc"), extra.value(QStringLiteral("draftCc")).toString()},
+            {QStringLiteral("bcc"), extra.value(QStringLiteral("draftBcc")).toString()},
+            {QStringLiteral("subject"), message.subject},
+            {QStringLiteral("plain"), message.fullBody},
+            {QStringLiteral("html"), extra.value(QStringLiteral("draftHtml")).toString()}};
+}
+
+void MailModel::deleteDraft(const QString &id)
+{
+    if (m_store && id.startsWith(QLatin1String("draft:")) && m_store->deleteLocalMessage(id)) {
+        if (m_selectedId == id) {
+            m_selectedId.clear();
+        }
+        reload();
+        emit selectedMessageChanged();
+    }
 }
 
 void MailModel::reload()

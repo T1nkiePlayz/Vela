@@ -62,6 +62,11 @@ public:
     Q_INVOKABLE void moveToTrash(const QString &id);
     Q_INVOKABLE void sendMessage(const QString &to, const QString &subject, const QString &body);
     Q_INVOKABLE void reload();
+    // Local drafts: shown in the Drafts folder, reopened by the compose window.
+    // draft keys: id (optional), accountId, to, cc, bcc, subject, plain, html. Returns the draft id.
+    Q_INVOKABLE QString saveDraft(const QVariantMap &draft);
+    Q_INVOKABLE QVariantMap loadDraft(const QString &id) const;
+    Q_INVOKABLE void deleteDraft(const QString &id);
 
 signals:
     void folderChanged();

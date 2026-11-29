@@ -26,6 +26,10 @@ public:
     // Most frequent correspondents whose name or address contains the text.
     QVariantList suggestContacts(const QString &text, int limit = 6) const;
     bool loadMessages(QList<QVariantMap> *messages, QString *error = nullptr) const;
+    // Saves a message at the top of the list (used for local Sent copies).
+    bool addLocalMessage(const QVariantMap &message, QString *error = nullptr);
+    // Deletes a message that exists only locally (no remote id), e.g. a draft.
+    bool deleteLocalMessage(const QString &messageId);
     bool saveMessages(const QList<QVariantMap> &messages, QString *error = nullptr);
     bool saveMessage(const QVariantMap &message, int sortOrder, QString *error = nullptr);
     bool saveFullBody(const QString &messageId,

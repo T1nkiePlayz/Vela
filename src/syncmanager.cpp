@@ -8,6 +8,7 @@
 #include "credentialvault.h"
 #include "mailstore.h"
 #include "rulebook.h"
+#include <QLocale>
 #include "mimebuilder.h"
 
 #include <QMetaObject>
@@ -396,6 +397,29 @@ QString SyncManager::sendMessage(const QVariantMap &draft, QString *error)
                                 &storeError)) {
         return fail(storeError);
     }
+    if (it->provider == MailProvider::PurelyMail) {
+        // PurelyMail does not file sent mail itself; keep a local copy once delivery succeeds.
+        const QString toLine = message.to.join(QStringLiteral(", "));
+        const QString plain = message.plainText.isEmpty() ? message.html : message.plainText;
+        m_sentCopies.insert(id, QVariantMap{
+            {QStringLiteral("messageId"), QStringLiteral("sent:%1").arg(id)},
+            {QStringLiteral("accountId"), accountId},
+            {QStringLiteral("remoteId"), QString{}},
+            {QStringLiteral("receivedAt"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+            {QStringLiteral("sender"), message.to.value(0)},
+            {QStringLiteral("address"), toLine},
+            {QStringLiteral("initials"), QStringLiteral("\u2197")},
+            {QStringLiteral("subject"), message.subject},
+            {QStringLiteral("preview"), plain.left(160).simplified()},
+            {QStringLiteral("body"), plain.left(160).simplified()},
+            {QStringLiteral("fullBody"), plain},
+            {QStringLiteral("fullBodyLoaded"), true},
+            {QStringLiteral("time"), QLocale().toString(QDateTime::currentDateTime(), QLocale::ShortFormat)},
+            {QStringLiteral("messageFolder"), QStringLiteral("sent")},
+            {QStringLiteral("avatarColor"), QStringLiteral("#8b79e8")},
+            {QStringLiteral("unread"), false},
+            {QStringLiteral("starred"), false}});
+    }
     emit sendStateChanged(id, QStringLiteral("queued"), {});
     QSettings().sync();
     const int delaySeconds = std::clamp(QSettings().value(QStringLiteral("send/undoSeconds"), 10).toInt(), 0, 60);
@@ -655,6 +679,13 @@ void SyncManager::completeSend(const QString &outboxId, const MailSendResult &re
     }
     if (m_store) {
         m_store->setOutboxState(outboxId, state, result.error, result.remoteId);
+    }
+    if (state != QLatin1String("queued")) {
+        const QVariantMap copy = m_sentCopies.take(outboxId);
+        if (state == QLatin1String("sent") && !copy.isEmpty() && m_store
+            && m_store->addLocalMessage(copy)) {
+            emit messagesUpdated();
+        }
     }
     emit sendStateChanged(outboxId, state, result.error);
 }

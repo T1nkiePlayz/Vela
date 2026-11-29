@@ -691,6 +691,18 @@ ApplicationWindow {
                                 }
                                 Item { Layout.fillWidth: true }
                                 ToolButton {
+                                    visible: selected.messageFolder === "drafts"
+                                    text: "✎ Edit draft"
+                                    palette.buttonText: accent
+                                    onClicked: openDraft(selected.messageId)
+                                }
+                                ToolButton {
+                                    visible: selected.messageFolder === "drafts"
+                                    text: "Discard"
+                                    palette.buttonText: muted
+                                    onClicked: mailbox.deleteDraft(selected.messageId)
+                                }
+                                ToolButton {
                                     text: "↶"
                                     font.pixelSize: 19
                                     palette.buttonText: muted
@@ -1104,9 +1116,45 @@ ApplicationWindow {
     property bool composeBusy: false
     property string composePendingId: ""
     property double composeScheduledAt: 0
+    property string composeDraftId: ""
+    property bool composeSkipDraft: false
     property var scheduledSends: []
 
+    function composeHasContent() {
+        return composeTo.text.trim().length > 0 || composeSubject.text.trim().length > 0
+            || composeFormatter.plain(composeBody.textDocument).trim().length > 0
+    }
+
+    function saveCurrentDraft() {
+        var choice = composeFrom.model[composeFrom.currentIndex]
+        composeDraftId = mailbox.saveDraft({
+            id: composeDraftId, accountId: choice ? choice.accountId : "", to: composeTo.text,
+            cc: composeCc.text, bcc: composeBcc.text, subject: composeSubject.text,
+            plain: composeFormatter.plain(composeBody.textDocument),
+            html: composeFormatter.html(composeBody.textDocument)})
+    }
+
+    function openDraft(id) {
+        var d = mailbox.loadDraft(id)
+        if (!d.id) return
+        composeDraftId = d.id
+        composeTo.text = d.to
+        composeCc.text = d.cc
+        composeBcc.text = d.bcc
+        composeDialog.showCc = d.cc.length > 0 || d.bcc.length > 0
+        composeSubject.text = d.subject
+        composeFormatter.setPlain(composeBody.textDocument, d.plain)
+        for (var i = 0; i < composeFrom.model.length; ++i)
+            if (composeFrom.model[i].accountId === d.accountId) composeFrom.currentIndex = i
+        composeDialog.open()
+    }
+
     function resetCompose() {
+        if (composeDraftId.length > 0) {
+            mailbox.deleteDraft(composeDraftId)
+            composeDraftId = ""
+        }
+        composeSkipDraft = true
         composeBusy = false
         composePendingId = ""
         composeScheduledAt = 0
@@ -1157,7 +1205,6 @@ ApplicationWindow {
             if (!composeBusy)
                 return
             if (state === "sent") {
-                mailbox.sendMessage(composeTo.text, composeSubject.text, composeFormatter.plain(composeBody.textDocument))
                 resetCompose()
             } else if (state === "cancelled") {
                 composeBusy = false
@@ -1402,6 +1449,10 @@ ApplicationWindow {
         id: composeDialog
         property var attachments: []
         property bool showCc: false
+        onClosed: {
+            if (composeSkipDraft) { composeSkipDraft = false; return }
+            if (!composeBusy && composeHasContent()) saveCurrentDraft()
+        }
         modal: true
         anchors.centerIn: Overlay.overlay
         width: Math.min(570, window.width - 40)

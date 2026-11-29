@@ -188,6 +188,22 @@ bool MailStore::loadMessages(QList<QVariantMap> *messages, QString *error) const
     return true;
 }
 
+bool MailStore::addLocalMessage(const QVariantMap &message, QString *error)
+{
+    QSqlQuery minimum(m_database);
+    const int order = minimum.exec(QStringLiteral("SELECT COALESCE(MIN(sort_order), 0) FROM messages"))
+            && minimum.next() ? minimum.value(0).toInt() - 1 : 0;
+    return saveMessage(message, order, error);
+}
+
+bool MailStore::deleteLocalMessage(const QString &messageId)
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("DELETE FROM messages WHERE id=:id AND remote_id=''"));
+    query.bindValue(QStringLiteral(":id"), messageId);
+    return query.exec() && query.numRowsAffected() == 1;
+}
+
 bool MailStore::saveMessages(const QList<QVariantMap> &messages, QString *error)
 {
     if (!m_database.isOpen()) {
@@ -882,7 +898,7 @@ bool MailStore::initializeSchema(QString *error)
         return false;
     }
     const int version = versionQuery.value(0).toInt();
-    if (version > 9) {
+    if (version > 10) {
         if (error) {
             *error = QStringLiteral("This mail database is newer than this Vela build supports.");
         }
