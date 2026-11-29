@@ -35,6 +35,7 @@ public:
     Q_INVOKABLE void syncNow();
     // Asks the daemon to exit (blocks briefly so the request is flushed before we quit).
     void quitDaemon();
+    Q_INVOKABLE void rescheduleSend(const QString &outboxId, double sendAtMs);
     // Mirrors a local draft into the PurelyMail Drafts folder (remove=true deletes the server copy).
     Q_INVOKABLE void pushDraft(const QString &accountId, const QString &draftId, const QString &from,
                                const QString &to, const QString &cc, const QString &bcc,

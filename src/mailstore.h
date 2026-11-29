@@ -108,6 +108,7 @@ public:
     bool muteThread(const QString &accountId, const QString &threadKey);
     bool unmuteThread(const QString &accountId, const QString &threadKey);
     bool isThreadMuted(const QString &accountId, const QString &threadKey) const;
+    bool rescheduleQueuedOutbox(const QString &id, qint64 sendAtMs);
     bool cancelQueuedOutbox(const QString &id);
     bool recoverInterruptedSends(QString *error = nullptr);
     bool removePreviewMessages(QString *error = nullptr);

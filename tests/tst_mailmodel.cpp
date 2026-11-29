@@ -816,6 +816,7 @@ private slots:
         model.unmuteThread(QStringLiteral("m:2"));
         QVERIFY(!model.isThreadMuted(QStringLiteral("m:1")));
         QVERIFY(model.scheduledSends().isEmpty());
+        QVERIFY(!store.rescheduleQueuedOutbox(QStringLiteral("missing"), 1));
     }
 
     void rulesMatchCaseInsensitivelyAndTrashBeatsArchive()

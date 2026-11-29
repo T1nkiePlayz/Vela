@@ -38,7 +38,7 @@ against live accounts at scale.
   links and tracking pixels.
 - **Writing:** HTML compose editor, Cc/Bcc, reply and forward with quoting,
   contact autocomplete (Google Contacts plus past correspondents), undo send,
-  send later (durable scheduled outbox, listed in the UI with cancel), and drafts that autosave, reopen with their formatting and mirror to a PurelyMail Drafts folder.
+  send later (durable scheduled outbox, listed in the UI with reschedule and cancel), and drafts that autosave, reopen with their formatting and mirror to a PurelyMail Drafts folder.
 - **Conversations:** threads follow Gmail thread ids or Message-ID /
   In-Reply-To / References headers (falling back to the subject, ignoring
   Re:/Fwd:) and collapse into one list row with a count; the reading pane

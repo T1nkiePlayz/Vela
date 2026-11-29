@@ -1683,6 +1683,18 @@ ApplicationWindow {
                         Layout.fillWidth: true
                     }
                     Button {
+                        text: "Reschedule"
+                        flat: true
+                        onClicked: rescheduleMenu.popup()
+                        Menu {
+                            id: rescheduleMenu
+                            MenuItem { text: "In 1 hour"; onTriggered: { syncManager.rescheduleSend(modelData.id, Date.now() + 3600000); Qt.callLater(refreshScheduled) } }
+                            MenuItem { text: "This evening 6 pm"; onTriggered: { syncManager.rescheduleSend(modelData.id, laterTime("evening")); Qt.callLater(refreshScheduled) } }
+                            MenuItem { text: "Tomorrow 8 am"; onTriggered: { syncManager.rescheduleSend(modelData.id, laterTime("morning")); Qt.callLater(refreshScheduled) } }
+                            MenuItem { text: "Monday 8 am"; onTriggered: { syncManager.rescheduleSend(modelData.id, laterTime("monday")); Qt.callLater(refreshScheduled) } }
+                        }
+                    }
+                    Button {
                         text: "Cancel"
                         flat: true
                         onClicked: {

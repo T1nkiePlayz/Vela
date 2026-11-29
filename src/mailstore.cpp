@@ -905,6 +905,15 @@ QList<QVariantMap> MailStore::scheduledOutbox() const
     return items;
 }
 
+bool MailStore::rescheduleQueuedOutbox(const QString &id, qint64 sendAtMs)
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("UPDATE outbox SET send_at=:t WHERE id=:id AND state='queued'"));
+    query.bindValue(QStringLiteral(":t"), sendAtMs);
+    query.bindValue(QStringLiteral(":id"), id);
+    return query.exec() && query.numRowsAffected() == 1;
+}
+
 bool MailStore::cancelQueuedOutbox(const QString &id)
 {
     QSqlQuery query(m_database);

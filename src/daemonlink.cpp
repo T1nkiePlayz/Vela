@@ -236,6 +236,12 @@ void DaemonLink::setUndoSendSeconds(int seconds)
     emit settingsChanged();
 }
 
+void DaemonLink::rescheduleSend(const QString &outboxId, double sendAtMs)
+{
+    send({{QStringLiteral("op"), QStringLiteral("rescheduleSend")}, {QStringLiteral("id"), outboxId},
+          {QStringLiteral("at"), sendAtMs}});
+}
+
 void DaemonLink::undoSend(const QString &outboxId)
 {
     send({{QStringLiteral("op"), QStringLiteral("cancelSend")}, {QStringLiteral("id"), outboxId}});

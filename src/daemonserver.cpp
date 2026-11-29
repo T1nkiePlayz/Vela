@@ -110,6 +110,9 @@ void DaemonServer::onReadyRead(QLocalSocket *socket)
             m_sync->fetchFullBody(msg.value(QStringLiteral("messageId")).toString(),
                                   msg.value(QStringLiteral("accountId")).toString(),
                                   msg.value(QStringLiteral("remoteId")).toString());
+        } else if (op == QLatin1String("rescheduleSend")) {
+            m_sync->rescheduleSend(msg.value(QStringLiteral("id")).toString(),
+                                   qint64(msg.value(QStringLiteral("at")).toDouble()));
         } else if (op == QLatin1String("cancelSend")) {
             m_sync->cancelSend(msg.value(QStringLiteral("id")).toString());
         } else if (op == QLatin1String("fetchAttachment")) {

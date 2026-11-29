@@ -450,9 +450,27 @@ void SyncManager::scheduleSend(const QString &id, qint64 delayMs)
         if (delayMs > chunk) {
             self->scheduleSend(id, delayMs - chunk);
         } else {
-            self->startSend(id);
+            // A reschedule may have moved the send time since this timer was armed.
+            const qint64 at = self->m_store ? self->m_store->outboxSendAt(id) : 0;
+            const qint64 wait = at > 0 ? at - QDateTime::currentMSecsSinceEpoch() : 0;
+            if (wait > 1000) {
+                self->scheduleSend(id, wait);
+            } else {
+                self->startSend(id);
+            }
         }
     });
+}
+
+bool SyncManager::rescheduleSend(const QString &outboxId, qint64 sendAtMs)
+{
+    if (m_activeSends.contains(outboxId) || !m_store || !m_store->rescheduleQueuedOutbox(outboxId, sendAtMs)) {
+        return false;
+    }
+    m_delayedSends.remove(outboxId);
+    scheduleSend(outboxId, std::max<qint64>(0, sendAtMs - QDateTime::currentMSecsSinceEpoch()));
+    emit sendStateChanged(outboxId, QStringLiteral("queued"), {});
+    return true;
 }
 
 bool SyncManager::cancelSend(const QString &outboxId)

@@ -52,6 +52,7 @@ public:
     void retryQueuedSends();
     // Undo send: succeeds only while the message is still inside its delay window.
     bool cancelSend(const QString &outboxId);
+    bool rescheduleSend(const QString &outboxId, qint64 sendAtMs);
     // Pushes queued read/star/archive/trash changes to the providers.
     void flushActions();
 
